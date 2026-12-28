@@ -93,6 +93,54 @@ public struct ChunkedFileCipher: Sendable {
         return output
     }
 
+    /// 将切片序列打包为长度前缀字节流，便于通过单一对象存储 Key 精确还原每片边界与 `isFinal` 标志。
+    /// 每片格式：`[4B big-endian combined length][1B isFinal (0|1)][combined bytes]`
+    public func encodeStream(_ chunks: [EncryptedChunk]) -> Data {
+        var out = Data()
+        for chunk in chunks {
+            var len = UInt32(chunk.combined.count).bigEndian
+            withUnsafeBytes(of: &len) { out.append(contentsOf: $0) }
+            out.append(chunk.isFinal ? 1 : 0)
+            out.append(chunk.combined)
+        }
+        return out
+    }
+
+    /// 从长度前缀字节流逆向拆解密文切片，校验长度与末尾完整度。
+    public func decodeStream(_ data: Data) throws -> [EncryptedChunk] {
+        var chunks: [EncryptedChunk] = []
+        var offset = 0
+        var index = 0
+        let bytes = Array(data)
+
+        while offset < bytes.count {
+            guard offset + 5 <= bytes.count else {
+                throw ChunkedCipherError.authenticationFailed
+            }
+            let len =
+                (Int(bytes[offset]) << 24) |
+                (Int(bytes[offset + 1]) << 16) |
+                (Int(bytes[offset + 2]) << 8) |
+                Int(bytes[offset + 3])
+            let isFinalByte = bytes[offset + 4]
+            guard isFinalByte == 0 || isFinalByte == 1, len >= 0 else {
+                throw ChunkedCipherError.authenticationFailed
+            }
+            offset += 5
+            guard offset + len <= bytes.count else {
+                throw ChunkedCipherError.authenticationFailed
+            }
+            let combined = Data(bytes[offset..<(offset + len)])
+            offset += len
+            chunks.append(EncryptedChunk(index: index, isFinal: isFinalByte == 1, combined: combined))
+            index += 1
+        }
+        guard !chunks.isEmpty else {
+            throw ChunkedCipherError.missingFinalChunk
+        }
+        return chunks
+    }
+
     private func sealChunk(_ data: Data, key: SymmetricKey, blobID: String, index: Int, isFinal: Bool) throws -> EncryptedChunk {
         let nonce = try deriveNonce(key: key, blobID: blobID, index: index)
         let aad = makeAAD(blobID: blobID, index: index, isFinal: isFinal)

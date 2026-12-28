@@ -14,6 +14,7 @@ private struct VaultIndexSnapshot: Codable, Sendable {
     var messages: [ChatMessage]
     var lastAckedSeq: Int64
     var relayServerURL: String
+    var pinnedCertSHA256: String?
     var ratchetSnapshotsData: Data?
 }
 
@@ -44,6 +45,7 @@ public actor EncryptedVaultStore: LocalMessageStore {
             messages: [],
             lastAckedSeq: 0,
             relayServerURL: defaultServerURL,
+            pinnedCertSHA256: nil,
             ratchetSnapshotsData: nil
         )
 
@@ -97,6 +99,16 @@ public actor EncryptedVaultStore: LocalMessageStore {
 
     public func saveRelayServerURL(_ url: String) throws {
         snapshot.relayServerURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        try persistIndex()
+    }
+
+    public func loadPinnedCertSHA256() -> String {
+        snapshot.pinnedCertSHA256 ?? ""
+    }
+
+    public func savePinnedCertSHA256(_ pin: String) throws {
+        let trimmed = pin.trimmingCharacters(in: .whitespacesAndNewlines)
+        snapshot.pinnedCertSHA256 = trimmed.isEmpty ? nil : trimmed
         try persistIndex()
     }
 

@@ -36,6 +36,7 @@ public final class AppStore {
     public private(set) var nearbyStatusText: String = "未开启广播"
     public private(set) var localMigrationCode: String = NearbyPairingCipher.generatePairingCode()
     public var serverURLInput: String = "http://127.0.0.1:8080"
+    public var pinnedCertSHA256Input: String = ""
     public var searchQuery: String = ""
     public var statusBanner: String?
     public var errorBanner: String?
@@ -74,6 +75,7 @@ public final class AppStore {
             self.vault = store
             self.identitySecrets = await store.loadIdentity()
             self.serverURLInput = await store.loadRelayServerURL()
+            self.pinnedCertSHA256Input = await store.loadPinnedCertSHA256()
 
             if let snapData = await store.loadRatchetSnapshotsData(),
                let snaps = try? JSONDecoder().decode([RatchetSessionSnapshot].self, from: snapData) {
@@ -85,7 +87,7 @@ public final class AppStore {
 
             await refreshFromVault()
             if let id = identitySecrets {
-                await relayClient.configure(baseURLString: serverURLInput, identity: id)
+                await relayClient.configure(baseURLString: serverURLInput, identity: id, pinnedCertSHA256: pinnedCertSHA256Input)
                 await checkRelayHealth()
                 await connectAndSyncIfReachable()
             }
@@ -111,8 +113,10 @@ public final class AppStore {
         let secrets = IdentityKeyGenerator.generateIdentity(displayName: trimmed)
         do {
             try await vault.saveIdentity(secrets)
+            try await vault.saveRelayServerURL(serverURLInput)
+            try await vault.savePinnedCertSHA256(pinnedCertSHA256Input)
             self.identitySecrets = secrets
-            await relayClient.configure(baseURLString: serverURLInput, identity: secrets)
+            await relayClient.configure(baseURLString: serverURLInput, identity: secrets, pinnedCertSHA256: pinnedCertSHA256Input)
             await refreshFromVault()
             statusBanner = "已在本机生成加密身份，服务端不留存账号信息"
             await checkRelayHealth()
@@ -303,12 +307,15 @@ public final class AppStore {
 
     // MARK: - 中转节点与实时同步
 
-    public func updateServerURL(_ url: String) async {
+    public func updateServerURL(_ url: String, pinnedCertSHA256: String? = nil) async {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let vault else { return }
         serverURLInput = trimmed
+        let pin = (pinnedCertSHA256 ?? pinnedCertSHA256Input).trimmingCharacters(in: .whitespacesAndNewlines)
+        pinnedCertSHA256Input = pin
         try? await vault.saveRelayServerURL(trimmed)
-        await relayClient.configure(baseURLString: trimmed, identity: identitySecrets)
+        try? await vault.savePinnedCertSHA256(pin)
+        await relayClient.configure(baseURLString: trimmed, identity: identitySecrets, pinnedCertSHA256: pin)
         await checkRelayHealth()
         await connectAndSyncIfReachable()
     }

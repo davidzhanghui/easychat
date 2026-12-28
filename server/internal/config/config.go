@@ -47,6 +47,9 @@ type Config struct {
 	R2SecretAccessKey string
 	R2Bucket          string
 	DevMockR2         bool
+
+	TLSCertFile string
+	TLSKeyFile  string
 }
 
 // Default 返回符合 EasyChat 红线的默认配置（未含密钥）。
@@ -101,6 +104,8 @@ func LoadFromEnv() (Config, error) {
 		cfg.R2Bucket = v
 	}
 	cfg.DevMockR2 = os.Getenv("EASYCHAT_DEV_MOCK_R2") == "1"
+	cfg.TLSCertFile = os.Getenv("EASYCHAT_TLS_CERT_FILE")
+	cfg.TLSKeyFile = os.Getenv("EASYCHAT_TLS_KEY_FILE")
 
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -141,6 +146,9 @@ func (c Config) Validate() error {
 		if c.R2AccountID == "" || c.R2AccessKeyID == "" || c.R2SecretAccessKey == "" {
 			return errors.New("R2 credentials (account id, access key id, secret access key) are required when EASYCHAT_DEV_MOCK_R2 != 1")
 		}
+	}
+	if (c.TLSCertFile == "") != (c.TLSKeyFile == "") {
+		return errors.New("EASYCHAT_TLS_CERT_FILE and EASYCHAT_TLS_KEY_FILE must both be set or both be empty")
 	}
 	return nil
 }

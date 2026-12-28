@@ -49,6 +49,8 @@ case "$MODE" in
     cp -R "$VENDOR_DIR/LibSignalFfi.xcframework/ios-arm64_x86_64-simulator" "$TMP_DIR/"
     rm -rf "$VENDOR_DIR/LibSignalFfi.xcframework"
     MAC_LIB="$VENDOR_DIR/libsignal/target/release/libsignal_ffi.a"
+    echo "▶ 执行 strip -S 去除调试符号瘦身 macOS 静态库..."
+    strip -S "$MAC_LIB"
     xcodebuild -create-xcframework \
       -library "$TMP_DIR/ios-arm64/libsignal_ffi.a" \
       -library "$TMP_DIR/ios-arm64_x86_64-simulator/libsignal_ffi.a" \

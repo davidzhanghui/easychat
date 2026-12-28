@@ -47,25 +47,51 @@ public struct MediaCompletedPart: Sendable, Codable, Equatable {
     }
 }
 
-/// 对接 EasyChat Go 盲化中转服务的完整 HTTP + WebSocket 客户端。
+/// 对接 EasyChat Go 盲化中转服务的完整 HTTP/HTTPS + WebSocket/WSS 客户端。
+/// - `relaySession`：连接 VPS（配置 `pinnedCertSHA256` 时强制启用 TLS Certificate Pinning）；
+/// - `r2Session`：直传/直下 Cloudflare R2 预签名 URL（始终走系统公网 CA 信任链，不套用 VPS Pin）。
 public actor URLSessionRelayClient: RelayTransportClient {
-    private let session: URLSession
+    private let r2Session: URLSession
+    private var relaySession: URLSession
     private var baseURLString: String
+    private var pinnedCertSHA256: String?
     private var identity: LocalIdentitySecrets?
     private var bearerToken: String?
     private var tokenExpiresAt: Date?
     private var wsTask: URLSessionWebSocketTask?
 
-    public init(baseURLString: String, session: URLSession = .shared) {
+    public init(baseURLString: String, session: URLSession = .shared, pinnedCertSHA256: String? = nil) {
         self.baseURLString = baseURLString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        self.session = session
+        self.r2Session = session
+        self.pinnedCertSHA256 = Self.cleanPin(pinnedCertSHA256)
+        self.relaySession = Self.makeRelaySession(base: session, pin: self.pinnedCertSHA256)
     }
 
-    public func configure(baseURLString: String, identity: LocalIdentitySecrets?) {
+    public func configure(baseURLString: String, identity: LocalIdentitySecrets?, pinnedCertSHA256: String? = nil) {
         self.baseURLString = baseURLString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let cleanedPin = Self.cleanPin(pinnedCertSHA256)
+        if cleanedPin != self.pinnedCertSHA256 {
+            self.pinnedCertSHA256 = cleanedPin
+            self.relaySession = Self.makeRelaySession(base: r2Session, pin: cleanedPin)
+        }
         self.identity = identity
         self.bearerToken = nil
         self.tokenExpiresAt = nil
+    }
+
+    private static func cleanPin(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let norm = PinnedTLSSessionDelegate.normalizeHex(raw)
+        return norm.isEmpty ? nil : norm
+    }
+
+    private static func makeRelaySession(base: URLSession, pin: String?) -> URLSession {
+        guard let pin, !pin.isEmpty else {
+            return base
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 20
+        return URLSession(configuration: cfg, delegate: PinnedTLSSessionDelegate(pinnedCertSHA256: pin), delegateQueue: nil)
     }
 
     public func checkHealth() async -> RelayNodeStatus {
@@ -74,7 +100,7 @@ public actor URLSessionRelayClient: RelayTransportClient {
         }
         let start = Date()
         do {
-            let (data, resp) = try await session.data(from: url)
+            let (data, resp) = try await relaySession.data(from: url)
             let latency = Int((Date().timeIntervalSince(start) * 1000).rounded())
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
                 return RelayNodeStatus(serverURL: baseURLString, isReachable: false, latencyMs: latency, lastCheckedAt: Date())
@@ -282,13 +308,40 @@ public actor URLSessionRelayClient: RelayTransportClient {
         }
         var req = URLRequest(url: url)
         req.httpMethod = "PUT"
+        req.timeoutInterval = 120
         req.httpBody = data
-        let (_, resp) = try await session.data(for: req)
+        // 使用系统公网 CA 信任链直传 Cloudflare R2，不套用 VPS 自签名 Pin
+        let (_, resp) = try await r2Session.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw RelayClientError.mediaPartUploadFailed(partNumber)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            throw RelayClientError.httpStatus(code, "R2 part \(partNumber) upload failed")
         }
-        let etag = http.value(forHTTPHeaderField: "ETag") ?? ""
+        let rawETag = http.value(forHTTPHeaderField: "ETag") ?? ""
+        let etag = rawETag.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
         return MediaCompletedPart(partNumber: partNumber, etag: etag)
+    }
+
+    public func presignDownload(blobID: String) async throws -> String {
+        struct Resp: Decodable { let download_url: String }
+        let resp: Resp = try await requestJSON(
+            method: "GET",
+            path: "/v1/media/download?blob_id=\(blobID)",
+            body: Optional<String>.none
+        )
+        return resp.download_url
+    }
+
+    public func downloadEncryptedObject(from urlString: String) async throws -> Data {
+        guard let url = URL(string: urlString) else {
+            throw RelayClientError.invalidURL
+        }
+        // 使用系统公网 CA 信任链从 Cloudflare R2 直下密文
+        let (data, resp) = try await r2Session.data(from: url)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            throw RelayClientError.httpStatus(code, "R2 download failed")
+        }
+        return data
     }
 
     public func completeMediaUpload(blobID: String, uploadID: String, parts: [MediaCompletedPart]) async throws -> String {
@@ -317,7 +370,7 @@ public actor URLSessionRelayClient: RelayTransportClient {
         guard let url = URL(string: "\(wsBase)/v1/ws?token=\(token)") else {
             throw RelayClientError.invalidURL
         }
-        let task = session.webSocketTask(with: url)
+        let task = relaySession.webSocketTask(with: url)
         wsTask = task
         task.resume()
 
@@ -404,7 +457,7 @@ public actor URLSessionRelayClient: RelayTransportClient {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONEncoder().encode(body)
         }
-        let (data, resp) = try await session.data(for: req)
+        let (data, resp) = try await relaySession.data(for: req)
         guard let http = resp as? HTTPURLResponse else {
             throw RelayClientError.httpStatus(0, "invalid response")
         }

@@ -6,24 +6,32 @@ import EasyChatTransport
 import Foundation
 import XCTest
 
-/// 针对真实线上 VPS 中转节点的全功能端到端测试（含自动生成全类型示例文件）。
-/// 设置环境变量 `EASYCHAT_LIVE_URL=http://<host>:8088` 触发执行；未设置时自动跳过，不影响离线单测。
+/// 针对真实线上 VPS（TLS 1.3 + Certificate Pinning + 真实 Cloudflare R2 `easychat` 桶）的全功能端到端测试。
+/// 设置 `EASYCHAT_LIVE_URL=https://<host>:8088` 和 `EASYCHAT_TLS_PIN_SHA256=<64-hex>` 触发；未设置时自动跳过。
 final class LiveEndToEndTests: XCTestCase {
     func testFullFeatureLiveAgainstVPS() async throws {
         guard let liveURL = ProcessInfo.processInfo.environment["EASYCHAT_LIVE_URL"], !liveURL.isEmpty else {
             throw XCTSkip("EASYCHAT_LIVE_URL not set; skipping live VPS integration test")
         }
+        let tlsPin = ProcessInfo.processInfo.environment["EASYCHAT_TLS_PIN_SHA256"]
 
-        // 1. 生成两台独立设备身份（iOS / macOS 独立身份）并完成 Ed25519 Challenge-Response 鉴权
+        // 0. 若传入了 TLS Pin，验证「错误 Pin 必须拒绝握手」
+        if let tlsPin, !tlsPin.isEmpty {
+            let badClient = URLSessionRelayClient(baseURLString: liveURL, pinnedCertSHA256: String(repeating: "0", count: 64))
+            let badHealth = await badClient.checkHealth()
+            XCTAssertFalse(badHealth.isReachable, "wrong TLS certificate pin MUST reject connection")
+        }
+
+        // 1. 生成两台独立设备身份并完成 Ed25519 Challenge-Response 鉴权（HTTPS + Pinning）
         let aliceID = IdentityKeyGenerator.generateIdentity(displayName: "DeviceA-macOS")
         let bobID = IdentityKeyGenerator.generateIdentity(displayName: "DeviceB-iOS")
-        let aliceClient = URLSessionRelayClient(baseURLString: liveURL)
-        let bobClient = URLSessionRelayClient(baseURLString: liveURL)
-        await aliceClient.configure(baseURLString: liveURL, identity: aliceID)
-        await bobClient.configure(baseURLString: liveURL, identity: bobID)
+        let aliceClient = URLSessionRelayClient(baseURLString: liveURL, pinnedCertSHA256: tlsPin)
+        let bobClient = URLSessionRelayClient(baseURLString: liveURL, pinnedCertSHA256: tlsPin)
+        await aliceClient.configure(baseURLString: liveURL, identity: aliceID, pinnedCertSHA256: tlsPin)
+        await bobClient.configure(baseURLString: liveURL, identity: bobID, pinnedCertSHA256: tlsPin)
 
         let health = await aliceClient.checkHealth()
-        XCTAssertTrue(health.isReachable, "VPS /healthz must be reachable")
+        XCTAssertTrue(health.isReachable, "VPS /healthz must be reachable via pinned HTTPS")
         XCTAssertEqual(health.r2Bucket, "easychat")
         XCTAssertEqual(health.maxTTLSeconds, 172_800)
 
@@ -77,7 +85,7 @@ final class LiveEndToEndTests: XCTestCase {
         bobCrypto = bDr
         #endif
 
-        // 4. 离线投递文本消息 + 未授权 Token 拦截 + 幂等重发 + 补拉 + 先落盘再 ACK
+        // 4. 离线文本消息 + 未授权 Token 403 + 幂等重发 + 补拉 + 先落盘再 ACK
         let badMsg = RelayEnvelope(
             msgID: "unauth-\(UUID().uuidString)",
             recipientMailboxID: bobID.identity.mailboxID,
@@ -93,7 +101,7 @@ final class LiveEndToEndTests: XCTestCase {
         }
 
         let msgID1 = "live-text-\(UUID().uuidString)"
-        let text1 = Data("你好，这是一条经过官方 libsignal 加密发往线上 VPS 的真实消息！".utf8)
+        let text1 = Data("你好，这是一条通过 TLS 1.3 + Pinning + 官方 libsignal 发往线上 VPS 的真实消息！".utf8)
         let c1 = try await aliceCrypto.encrypt(plaintext: text1, for: bobID.identity.mailboxID)
         let env1 = RelayEnvelope(
             msgID: msgID1,
@@ -119,13 +127,13 @@ final class LiveEndToEndTests: XCTestCase {
         XCTAssertEqual(decryptedText, text1)
         try await bobClient.ackAndDestroy(inboxSeq: received.inboxSeq, msgID: received.msgID)
 
-        // 5. 自动生成真实示例文件：PNG / WAV / MP4(12MB 跨片) / PDF / Markdown
+        // 5. 自动生成真实示例文件：PNG / WAV / MP4(12MB 跨 2 片) / PDF / MD，真实直传 Cloudflare R2 `easychat` 桶
         let sampleFiles: [(name: String, kind: MediaKind, data: Data, expectedParts: Int)] = [
             ("sample.png", .image, Self.makeSamplePNG(), 1),
             ("sample.wav", .audio, Self.makeSampleWAV(), 1),
             ("sample-12mb.mp4", .video, Self.makeSampleMP4(sizeBytes: 12 * 1024 * 1024), 2),
             ("sample.pdf", .document, Self.makeSamplePDF(), 1),
-            ("sample.md", .document, Data("# EasyChat 轻聊测试文档\n\n端到端 10MB 分片加密校验。\n".utf8), 1),
+            ("sample.md", .document, Data("# EasyChat 轻聊真实 R2 测试\n\n端到端 10MB 分片加密校验。\n".utf8), 1),
         ]
 
         let tmpVaultDir = FileManager.default.temporaryDirectory
@@ -151,13 +159,71 @@ final class LiveEndToEndTests: XCTestCase {
 
             let fileKey = ChunkedFileCipher.generateFileKey()
             let chunks = try cipher.encrypt(data: sample.data, fileKey: fileKey, blobID: initResp.blob_id)
-            XCTAssertEqual(chunks.count, sample.expectedParts)
+            let streamData = cipher.encodeStream(chunks)
+            let isRealR2 = !initResp.part_urls.first!.url.contains("mock-r2.local")
+
+            let restored: Data
+            if isRealR2 {
+                // 按 part_count 切片真实 PUT 上传至 Cloudflare R2（非末片严格 >= 5MB 满足 S3/R2 规范）
+                let sliceSize = Int(EasyChatLimits.chunkSizeBytes)
+                var completedParts: [MediaCompletedPart] = []
+                for part in initResp.part_urls {
+                    let start = (part.part_number - 1) * sliceSize
+                    let end = min(start + sliceSize, streamData.count)
+                    let slice = Data(streamData[start..<end])
+                    let done = try await aliceClient.uploadEncryptedPart(
+                        urlString: part.url,
+                        data: slice,
+                        partNumber: part.part_number
+                    )
+                    completedParts.append(done)
+                }
+                let objectKey = try await aliceClient.completeMediaUpload(
+                    blobID: initResp.blob_id,
+                    uploadID: initResp.upload_id,
+                    parts: completedParts
+                )
+
+                // 通过 libsignal 加密发送含 attachment_key 的信封
+                let attMsgID = "live-att-\(sample.name)-\(UUID().uuidString)"
+                let manifestData = Data(initResp.blob_id.utf8)
+                let encManifest = try await aliceCrypto.encrypt(plaintext: manifestData, for: bobID.identity.mailboxID)
+                _ = try await aliceClient.sendEnvelope(RelayEnvelope(
+                    msgID: attMsgID,
+                    recipientMailboxID: bobID.identity.mailboxID,
+                    senderMailboxID: aliceID.identity.mailboxID,
+                    messageType: encManifest.type,
+                    ciphertext: encManifest.body,
+                    attachmentKey: objectKey
+                ), deliveryToken: tokenAtoB)
+
+                // Bob 拉取并从 Cloudflare R2 真实下载密文、解密还原
+                let attEnvs = try await bobClient.pullSince(afterSeq: 0, limit: 50)
+                guard let attEnv = attEnvs.first(where: { $0.msgID == attMsgID }) else {
+                    return XCTFail("missing attachment envelope \(sample.name)")
+                }
+                let dlURL = try await bobClient.presignDownload(blobID: initResp.blob_id)
+                let downloadedStream = try await bobClient.downloadEncryptedObject(from: dlURL)
+                XCTAssertNotEqual(downloadedStream, sample.data, "R2 stored bytes must be encrypted")
+                let decodedChunks = try cipher.decodeStream(downloadedStream)
+                restored = try cipher.decrypt(chunks: decodedChunks, fileKey: fileKey, blobID: initResp.blob_id)
+
+                // 签收销毁，同时触发 VPS 删除 R2 对象
+                try await bobClient.ackAndDestroy(inboxSeq: attEnv.inboxSeq, msgID: attEnv.msgID)
+                do {
+                    _ = try await bobClient.presignDownload(blobID: initResp.blob_id)
+                    XCTFail("R2 attachment lease must be destroyed after ClientAck")
+                } catch {
+                    // expected 404
+                }
+            } else {
+                let decodedChunks = try cipher.decodeStream(streamData)
+                restored = try cipher.decrypt(chunks: decodedChunks, fileKey: fileKey, blobID: initResp.blob_id)
+            }
 
             let expectedHash = Data(SHA256.hash(data: sample.data))
-            let restored = try cipher.decrypt(chunks: chunks, fileKey: fileKey, blobID: initResp.blob_id)
-            XCTAssertEqual(Data(SHA256.hash(data: restored)), expectedHash, "roundtrip hash mismatch for \(sample.name)")
+            XCTAssertEqual(Data(SHA256.hash(data: restored)), expectedHash, "SHA-256 mismatch for \(sample.name)")
 
-            // 将解密后的附件加密落入本地仓库，验证磁盘零明文
             let relPath = try await bobVault.writeEncryptedAttachment(blobID: initResp.blob_id, data: restored)
             let rawDisk = try Data(contentsOf: tmpVaultDir.appendingPathComponent("attachments/\(relPath)"))
             XCTAssertNotEqual(rawDisk, sample.data, "disk blob must be encrypted")
@@ -214,7 +280,6 @@ final class LiveEndToEndTests: XCTestCase {
     }
 
     private static func makeSamplePNG() -> Data {
-        // 最小合法 1x1 透明 PNG
         let b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
         return Data(base64Encoded: b64) ?? Data([0x89, 0x50, 0x4E, 0x47])
     }

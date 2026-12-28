@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"log"
 	"net/http"
@@ -73,6 +74,16 @@ func main() {
 	}
 
 	go func() {
+		if cfg.TLSCertFile != "" {
+			httpSrv.TLSConfig = &tls.Config{
+				MinVersion: tls.VersionTLS13,
+			}
+			log.Printf("EasyChat relayd listening on %s (TLS 1.3 enabled, max_ttl=%s, bucket=%s)", cfg.ListenAddr, cfg.MaxTTL, cfg.R2Bucket)
+			if err := httpSrv.ListenAndServeTLS(cfg.TLSCertFile, cfg.TLSKeyFile); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Fatalf("https server error: %v", err)
+			}
+			return
+		}
 		log.Printf("EasyChat relayd listening on %s (max_ttl=%s, bucket=%s)", cfg.ListenAddr, cfg.MaxTTL, cfg.R2Bucket)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server error: %v", err)

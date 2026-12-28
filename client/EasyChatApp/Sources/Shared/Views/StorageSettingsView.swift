@@ -12,6 +12,7 @@ public struct StorageSettingsView: View {
     @State private var selectedIDs: Set<String> = []
     @State private var showConfirmDelete = false
     @State private var urlDraft: String = ""
+    @State private var pinDraft: String = ""
 
     public init(store: AppStore, embedded: Bool = false) {
         self.store = store
@@ -37,6 +38,7 @@ public struct StorageSettingsView: View {
         }
         .onAppear {
             urlDraft = store.serverURLInput
+            pinDraft = store.pinnedCertSHA256Input
         }
         .alert("确认批量永久删除本机文件？", isPresented: $showConfirmDelete) {
             Button("取消", role: .cancel) {}
@@ -108,7 +110,7 @@ public struct StorageSettingsView: View {
                             .padding(8)
                             .background(EasyChatTheme.surfaceLow(scheme), in: RoundedRectangle(cornerRadius: 8))
                         Button("检测") {
-                            Task { await store.updateServerURL(urlDraft) }
+                            Task { await store.updateServerURL(urlDraft, pinnedCertSHA256: pinDraft) }
                         }
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 12)
@@ -117,6 +119,11 @@ public struct StorageSettingsView: View {
                         .background(EasyChatTheme.primaryContainer(scheme), in: Capsule())
                         .buttonStyle(.plain)
                     }
+                    TextField("TLS 证书固定 SHA-256 指纹（无域名自签名 HTTPS/WSS 必填）", text: $pinDraft)
+                        .textFieldStyle(.plain)
+                        .font(.caption2.monospaced())
+                        .padding(8)
+                        .background(EasyChatTheme.surfaceLow(scheme), in: RoundedRectangle(cornerRadius: 8))
                     Text("Cloudflare R2 桶：\(store.nodeStatus.r2Bucket) · 切片 10 MB · 视频 ≤ 200 MB / 非视频 ≤ 50 MB · 最长暂存 48h")
                         .font(.caption2)
                         .foregroundStyle(EasyChatTheme.textSecondary(scheme))

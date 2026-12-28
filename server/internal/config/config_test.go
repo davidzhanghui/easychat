@@ -78,3 +78,15 @@ func TestConfigRejectsQuotaDrift(t *testing.T) {
 		t.Fatal("expected error for drifted ChunkSizeBytes")
 	}
 }
+
+func TestConfigTLSPairValidation(t *testing.T) {
+	cfg := validTestConfig()
+	cfg.TLSCertFile = "/etc/easychat/tls/server.crt"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected error when only TLSCertFile is set")
+	}
+	cfg.TLSKeyFile = "/etc/easychat/tls/server.key"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid config when both TLS files set, got %v", err)
+	}
+}

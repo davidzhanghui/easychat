@@ -4,20 +4,27 @@ import UniformTypeIdentifiers
 
 #if os(iOS)
 import PhotosUI
+import UIKit
+#else
+import AppKit
 #endif
 
-/// Stitch「聊天对话」核心视图（支持文本、图片、语音、视频、多格式文档及可展开的本机存储详情）。
+/// Stitch「聊天对话」核心视图（非对称气泡、多柱语音波形、媒体卡片底栏、多行输入、失败重试、录音独立控制条）。
 public struct ChatRoomView: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var store: AppStore
     let contact: ContactRecord
     var showBackButton: Bool = false
+    var isDesktop: Bool = false
     var onBack: (() -> Void)? = nil
 
     @State private var draftText: String = ""
     @State private var showStorageDetail = false
+    @State private var copiedFingerprint = false
     @State private var showFileImporter = false
     @State private var importKind: MediaKind = .document
+    @State private var pendingDeleteMessage: ChatMessage?
     @FocusState private var isInputFocused: Bool
     #if os(iOS)
     @State private var selectedPhotoItem: PhotosPickerItem?
@@ -30,225 +37,35 @@ public struct ChatRoomView: View {
         store: AppStore,
         contact: ContactRecord,
         showBackButton: Bool = false,
+        isDesktop: Bool = false,
         onBack: (() -> Void)? = nil
     ) {
         self.store = store
         self.contact = contact
         self.showBackButton = showBackButton
+        self.isDesktop = isDesktop
         self.onBack = onBack
+    }
+
+    private var hasDraftText: Bool {
+        !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     public var body: some View {
         VStack(spacing: 0) {
-            // 顶栏
-            HStack(spacing: 10) {
-                if showBackButton {
-                    Button {
-                        onBack?()
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.headline)
-                            .foregroundStyle(EasyChatTheme.textPrimary(scheme))
-                            .padding(6)
-                    }
-                    .buttonStyle(.plain)
-                }
-                AvatarBadge(name: contact.displayName, size: 36)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(contact.displayName)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(EasyChatTheme.textPrimary(scheme))
-                    Text("端到端加密中转 · 仅存本机")
-                        .font(.caption2)
-                        .foregroundStyle(EasyChatTheme.sage(scheme))
-                }
-                Spacer()
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showStorageDetail.toggle()
-                    }
-                } label: {
-                    LocalStatusPill("0 B", icon: "checkmark.shield.fill")
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(EasyChatTheme.surfaceLow(scheme))
+            roomHeader
 
-            // 可展开「本机加密存储详情」抽屉
             if showStorageDetail {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Label("本机加密存储详情 · 服务端留存 0 B", systemImage: "lock.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(EasyChatTheme.sage(scheme))
-                        Spacer()
-                        Button("管理缓存 →") {
-                            store.activeSheet = .storageSettings
-                        }
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(EasyChatTheme.primary(scheme))
-                        .buttonStyle(.plain)
-                    }
-                    Text("安全指纹：\(store.safetyFingerprint(with: contact))")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(EasyChatTheme.textSecondary(scheme))
-                    Text("对方设备签收后密文立即从服务端销毁，未签收消息最长暂存 48 小时。")
-                        .font(.caption2)
-                        .foregroundStyle(EasyChatTheme.textSecondary(scheme))
-                }
-                .padding(12)
-                .background(EasyChatTheme.sageContainer(scheme).opacity(0.45))
+                storageDetailDrawer
             }
 
             Divider().overlay(EasyChatTheme.outline(scheme))
 
-            // 消息流
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(spacing: 10) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "lock.fill")
-                                .font(.caption2)
-                            Text("经服务端瞬时中转 · 记录仅加密保存在本机")
-                                .font(.caption2)
-                        }
-                        .foregroundStyle(EasyChatTheme.textSecondary(scheme))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
-                        .background(EasyChatTheme.surface(scheme), in: Capsule())
-                        .padding(.vertical, 8)
+            messageStream
 
-                        ForEach(store.activeMessages) { message in
-                            messageBubble(message)
-                                .id(message.msgID)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 12)
-                    .frame(maxWidth: .infinity, alignment: .top)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        isInputFocused = false
-                        dismissKeyboard()
-                    }
-                }
-                .scrollDismissesKeyboard(.interactively)
-                .onChange(of: store.activeMessages.count) { _, _ in
-                    if let lastID = store.activeMessages.last?.msgID {
-                        withAnimation {
-                            proxy.scrollTo(lastID, anchor: .bottom)
-                        }
-                    }
-                }
-            }
+            Divider().overlay(EasyChatTheme.outline(scheme))
 
-            // 底部胶囊输入栏（附件快捷入口折叠到左侧 + 菜单）
-            HStack(spacing: 8) {
-                Menu {
-                    Button {
-                        isInputFocused = false
-                        dismissKeyboard()
-                        #if os(iOS)
-                        showPhotoPicker = true
-                        #else
-                        importKind = .image
-                        showFileImporter = true
-                        #endif
-                    } label: {
-                        Label("图片", systemImage: "photo")
-                    }
-
-                    Button {
-                        isInputFocused = false
-                        dismissKeyboard()
-                        #if os(iOS)
-                        showVideoPicker = true
-                        #else
-                        importKind = .video
-                        showFileImporter = true
-                        #endif
-                    } label: {
-                        Label("视频（≤200MB）", systemImage: "video")
-                    }
-
-                    Button {
-                        isInputFocused = false
-                        dismissKeyboard()
-                        importKind = .document
-                        showFileImporter = true
-                    } label: {
-                        Label("文件（PDF/Office/MD）", systemImage: "doc.text")
-                    }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.title3.weight(.medium))
-                        .foregroundStyle(EasyChatTheme.textSecondary(scheme))
-                        .frame(width: 34, height: 34)
-                        .background(EasyChatTheme.surface(scheme), in: Circle())
-                }
-                .menuIndicator(.hidden)
-                #if os(macOS)
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                #endif
-
-                Button {
-                    isInputFocused = false
-                    dismissKeyboard()
-                    toggleVoiceRecording()
-                } label: {
-                    Image(systemName: store.voiceRecorder.isRecording ? "stop.circle.fill" : "mic.fill")
-                        .font(.title3)
-                        .foregroundStyle(store.voiceRecorder.isRecording ? EasyChatTheme.danger(scheme) : EasyChatTheme.textSecondary(scheme))
-                        .frame(width: 34, height: 34)
-                        .background(EasyChatTheme.surface(scheme), in: Circle())
-                }
-                .buttonStyle(.plain)
-
-                TextField(
-                    store.voiceRecorder.isRecording
-                        ? "正在录音 \(String(format: "%.1f", store.voiceRecorder.recordingDuration))s，再次点击发送"
-                        : "输入端到端加密消息…",
-                    text: $draftText
-                )
-                .focused($isInputFocused)
-                .textFieldStyle(.plain)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .background(EasyChatTheme.card(scheme), in: Capsule())
-                .overlay(Capsule().stroke(EasyChatTheme.outline(scheme), lineWidth: 1))
-                .onSubmit {
-                    if draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        isInputFocused = false
-                        dismissKeyboard()
-                    } else {
-                        sendDraft()
-                    }
-                }
-
-                Button {
-                    sendDraft()
-                } label: {
-                    Image(systemName: "arrow.up")
-                        .font(.headline)
-                        .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
-                        .background(
-                            draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                ? EasyChatTheme.primaryContainer(scheme).opacity(0.4)
-                                : EasyChatTheme.primaryContainer(scheme),
-                            in: Circle()
-                        )
-                }
-                .buttonStyle(.plain)
-                .disabled(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            .padding(.horizontal, 14)
-            .padding(.top, 10)
-            .padding(.bottom, 12)
-            .background(EasyChatTheme.surfaceLow(scheme))
+            composerArea
         }
         .background(EasyChatTheme.background(scheme))
         .keyboardDismissToolbar()
@@ -282,7 +99,411 @@ public struct ChatRoomView: View {
             Task { await handlePickedVideoItem(newItem) }
         }
         #endif
+        .alert("删除这条本地记录？", isPresented: Binding(
+            get: { pendingDeleteMessage != nil },
+            set: { if !$0 { pendingDeleteMessage = nil } }
+        ), presenting: pendingDeleteMessage) { msg in
+            Button("取消", role: .cancel) { pendingDeleteMessage = nil }
+            Button("永久删除", role: .destructive) {
+                let id = msg.msgID
+                pendingDeleteMessage = nil
+                Task { await store.deleteLocalMessage(msgID: id) }
+            }
+        } message: { _ in
+            Text("仅从本机加密库永久移除该消息及对应附件，服务端无副本，删除后无法恢复。")
+        }
     }
+
+    // MARK: - 顶栏与可展开加密详情抽屉
+
+    private var roomHeader: some View {
+        HStack(spacing: 10) {
+            if showBackButton {
+                CircleIconButton(systemImage: "chevron.left", label: "返回会话列表") {
+                    onBack?()
+                }
+            }
+            AvatarBadge(name: contact.displayName, size: 38)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(contact.displayName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(EasyChatTheme.textPrimary(scheme))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(store.nodeStatus.isReachable ? EasyChatTheme.sage(scheme) : EasyChatTheme.textSecondary(scheme).opacity(0.5))
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                    Text(store.nodeStatus.isReachable ? "端到端加密中转 · 仅存本机" : "离线浏览 · 仅存本机")
+                        .font(.caption2)
+                        .foregroundStyle(store.nodeStatus.isReachable ? EasyChatTheme.sage(scheme) : EasyChatTheme.textSecondary(scheme))
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 6)
+
+            if !isDesktop {
+                CircleIconButton(
+                    systemImage: scheme == .dark ? "sun.max.fill" : "moon.fill",
+                    label: scheme == .dark ? "切换浅色模式" : "切换深色模式"
+                ) {
+                    store.toggleColorScheme(current: scheme)
+                }
+            }
+
+            Button {
+                let toggle = { showStorageDetail.toggle() }
+                if reduceMotion { toggle() } else { withAnimation(.easeOut(duration: 0.18), toggle) }
+            } label: {
+                LocalStatusPill(
+                    showStorageDetail ? "收起详情" : "云端 0 B",
+                    icon: "checkmark.shield.fill",
+                    compact: true
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(showStorageDetail ? "收起本机加密存储详情" : "查看本机加密存储详情与安全指纹")
+            .help("查看与该联系人的安全指纹和零留存说明")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(EasyChatTheme.surfaceLow(scheme))
+    }
+
+    private var storageDetailDrawer: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("本机加密存储详情 · 服务端留存 0 B", systemImage: "lock.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(EasyChatTheme.onSageContainer(scheme))
+                Spacer()
+                Button("管理缓存 →") {
+                    store.activeSheet = .storageSettings
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(EasyChatTheme.primary(scheme))
+                .buttonStyle(.plain)
+            }
+
+            let fp = store.safetyFingerprint(with: contact)
+            HStack(spacing: 8) {
+                Text("安全指纹：\(fp)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(EasyChatTheme.textPrimary(scheme))
+                    .textSelection(.enabled)
+                Spacer()
+                Button {
+                    copyTextToPasteboard(fp)
+                    copiedFingerprint = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(2))
+                        copiedFingerprint = false
+                    }
+                } label: {
+                    Text(copiedFingerprint ? "已复制" : "复制指纹")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(EasyChatTheme.primary(scheme))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(EasyChatTheme.card(scheme), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            Text("对方设备签收后密文立即从服务端销毁，未签收消息最长暂存 48 小时。")
+                .font(.caption2)
+                .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(EasyChatTheme.sageContainer(scheme).opacity(scheme == .dark ? 0.42 : 0.45))
+    }
+
+    // MARK: - 消息流
+
+    private var messageStream: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 0) {
+                    if store.activeMessages.isEmpty {
+                        VStack(spacing: 10) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "lock.fill")
+                                    .font(.caption2)
+                                Text("端到端加密已就绪 · 消息经服务端瞬时中转后仅存本机")
+                                    .font(.caption2)
+                            }
+                            .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(EasyChatTheme.surface(scheme), in: Capsule())
+                            .padding(.top, 20)
+
+                            Text("向「\(contact.displayName)」发送第一条加密消息吧")
+                                .font(.caption)
+                                .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+                                .padding(.top, 6)
+                        }
+                        .frame(maxWidth: .infinity)
+                    } else {
+                        let messages = store.activeMessages
+                        ForEach(Array(messages.enumerated()), id: \.element.msgID) { idx, message in
+                            let prev = idx > 0 ? messages[idx - 1] : nil
+                            let showDatePill = shouldShowDateDivider(current: message, previous: prev)
+                            let topGap: CGFloat = {
+                                if idx == 0 { return 4 }
+                                if showDatePill { return 14 }
+                                return (prev?.isOutgoing == message.isOutgoing) ? 6 : 12
+                            }()
+
+                            if showDatePill {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "lock.fill")
+                                        .font(.caption2)
+                                    Text("\(EasyChatTimeFormat.roomHeaderDate(message.createdAt)) · 消息经服务端中转后已清除")
+                                        .font(.caption2.monospacedDigit())
+                                }
+                                .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 5)
+                                .background(EasyChatTheme.surface(scheme), in: Capsule())
+                                .overlay(Capsule().stroke(EasyChatTheme.outline(scheme).opacity(0.6), lineWidth: 0.75))
+                                .padding(.top, idx == 0 ? 12 : 16)
+                                .padding(.bottom, 8)
+                            }
+
+                            messageBubble(message)
+                                .padding(.top, topGap)
+                                .id(message.msgID)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 16)
+                .frame(maxWidth: .infinity, alignment: .top)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    isInputFocused = false
+                    dismissKeyboard()
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: store.activeMessages.count) { _, _ in
+                if let lastID = store.activeMessages.last?.msgID {
+                    if reduceMotion {
+                        proxy.scrollTo(lastID, anchor: .bottom)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo(lastID, anchor: .bottom)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func shouldShowDateDivider(current: ChatMessage, previous: ChatMessage?) -> Bool {
+        guard let previous else { return true }
+        return current.createdAt.timeIntervalSince(previous.createdAt) > 10 * 60
+            || !Calendar.current.isDate(current.createdAt, inSameDayAs: previous.createdAt)
+    }
+
+    // MARK: - 底部输入栏（支持多行输入 + 独立录音控制条 + 桌面格式提示）
+
+    private var composerArea: some View {
+        VStack(spacing: 6) {
+            if store.voiceRecorder.isRecording {
+                recordingControlBar
+            } else {
+                standardComposerBar
+            }
+
+            if isDesktop && !store.voiceRecorder.isRecording {
+                Text("支持：图片 · 视频 (≤200 MB) · PDF · PPT · Excel · Word · TXT · HTML · Markdown")
+                    .font(.caption2)
+                    .foregroundStyle(EasyChatTheme.textSecondary(scheme).opacity(0.85))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 6)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 10)
+        .padding(.bottom, 12)
+        .background(EasyChatTheme.surfaceLow(scheme))
+    }
+
+    private var recordingControlBar: some View {
+        HStack(spacing: 10) {
+            Button {
+                store.voiceRecorder.cancelRecording()
+            } label: {
+                Text("取消")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(EasyChatTheme.surface(scheme), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("取消录音")
+
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(EasyChatTheme.danger(scheme))
+                    .frame(width: 9, height: 9)
+                Text("正在录音")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(EasyChatTheme.textPrimary(scheme))
+                Spacer()
+                Text(formatMediaDuration(store.voiceRecorder.recordingDuration))
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(EasyChatTheme.danger(scheme))
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(EasyChatTheme.card(scheme), in: Capsule())
+            .overlay(Capsule().stroke(EasyChatTheme.danger(scheme).opacity(0.45), lineWidth: 1))
+
+            Button {
+                stopAndSendVoiceRecording()
+            } label: {
+                Label("发送", systemImage: "arrow.up")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(EasyChatTheme.onPrimaryContainer(scheme))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(EasyChatTheme.primaryContainer(scheme), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("停止并发送语音消息")
+        }
+    }
+
+    private var standardComposerBar: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            CircleIconButton(
+                systemImage: "mic.fill",
+                label: "录制语音消息"
+            ) {
+                isInputFocused = false
+                dismissKeyboard()
+                startVoiceRecording()
+            }
+
+            TextField(
+                isDesktop ? "输入端到端加密消息（回车发送）…" : "输入消息（支持图片、视频与文档）…",
+                text: $draftText,
+                axis: .vertical
+            )
+            .focused($isInputFocused)
+            .textFieldStyle(.plain)
+            .font(.body)
+            .lineLimit(1...5)
+            .foregroundStyle(EasyChatTheme.textPrimary(scheme))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(EasyChatTheme.card(scheme), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .stroke(EasyChatTheme.outline(scheme), lineWidth: 1)
+            )
+            .onSubmit {
+                if hasDraftText {
+                    sendDraft()
+                } else {
+                    isInputFocused = false
+                    dismissKeyboard()
+                }
+            }
+
+            Menu {
+                Button {
+                    isInputFocused = false
+                    dismissKeyboard()
+                    #if os(iOS)
+                    showPhotoPicker = true
+                    #else
+                    importKind = .image
+                    showFileImporter = true
+                    #endif
+                } label: {
+                    Label("发送图片", systemImage: "photo")
+                }
+
+                Button {
+                    isInputFocused = false
+                    dismissKeyboard()
+                    #if os(iOS)
+                    showVideoPicker = true
+                    #else
+                    importKind = .video
+                    showFileImporter = true
+                    #endif
+                } label: {
+                    Label("发送视频（≤ 200 MB）", systemImage: "video")
+                }
+
+                Button {
+                    isInputFocused = false
+                    dismissKeyboard()
+                    importKind = .document
+                    showFileImporter = true
+                } label: {
+                    Label("发送文件（PDF / Office / MD）", systemImage: "doc.text")
+                }
+            } label: {
+                Image(systemName: "paperclip")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+                    #if os(iOS)
+                    .frame(width: 36, height: 36)
+                    .background(EasyChatTheme.surface(scheme), in: Circle())
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                    #else
+                    .frame(width: 34, height: 34)
+                    .background(EasyChatTheme.surface(scheme), in: Circle())
+                    #endif
+            }
+            .menuIndicator(.hidden)
+            #if os(macOS)
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            #endif
+            .accessibilityLabel("添加图片、视频或文档附件")
+            .help("发送图片、视频或文档")
+
+            Button {
+                sendDraft()
+            } label: {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(hasDraftText ? EasyChatTheme.onPrimaryContainer(scheme) : EasyChatTheme.textSecondary(scheme))
+                    #if os(iOS)
+                    .frame(width: 38, height: 38)
+                    .background(
+                        hasDraftText ? EasyChatTheme.primaryContainer(scheme) : EasyChatTheme.surfaceHigh(scheme),
+                        in: Circle()
+                    )
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                    #else
+                    .frame(width: 36, height: 36)
+                    .background(
+                        hasDraftText ? EasyChatTheme.primaryContainer(scheme) : EasyChatTheme.surfaceHigh(scheme),
+                        in: Circle()
+                    )
+                    #endif
+            }
+            .buttonStyle(.plain)
+            .disabled(!hasDraftText)
+            .accessibilityLabel("发送消息")
+            .help("发送消息")
+        }
+    }
+
+    // MARK: - 气泡渲染
 
     @ViewBuilder
     private func messageBubble(_ message: ChatMessage) -> some View {
@@ -291,19 +512,68 @@ public struct ChatRoomView: View {
 
             VStack(alignment: message.isOutgoing ? .trailing : .leading, spacing: 4) {
                 bubbleBody(message)
-                HStack(spacing: 4) {
-                    Text(formatTimestamp(message.createdAt))
+                    .contextMenu {
+                        if case .text(let text) = message.content {
+                            Button {
+                                copyTextToPasteboard(text)
+                                store.statusBanner = "已复制文本内容"
+                            } label: {
+                                Label("复制文本", systemImage: "doc.on.doc")
+                            }
+                        }
+                        if message.isOutgoing && message.state == .failed, case .text = message.content {
+                            Button {
+                                Task { await store.retryFailedTextMessage(message) }
+                            } label: {
+                                Label("重新发送", systemImage: "arrow.clockwise")
+                            }
+                        }
+                        Button(role: .destructive) {
+                            pendingDeleteMessage = message
+                        } label: {
+                            Label("删除本地记录", systemImage: "trash")
+                        }
+                    }
+
+                HStack(spacing: 6) {
+                    Text(EasyChatTimeFormat.hhmm(message.createdAt))
                         .font(.caption2.monospacedDigit())
+                        .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+
                     if message.isOutgoing {
-                        Text(deliveryLabel(message.state))
-                            .font(.caption2)
+                        if message.state == .failed {
+                            Text("发送失败")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(EasyChatTheme.danger(scheme))
+                            if case .text = message.content {
+                                Button {
+                                    Task { await store.retryFailedTextMessage(message) }
+                                } label: {
+                                    Label("重试", systemImage: "arrow.clockwise")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(EasyChatTheme.onDangerContainer(scheme))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 2)
+                                        .background(EasyChatTheme.dangerContainer(scheme), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("重试发送失败的消息")
+                            }
+                        } else {
+                            Text("· \(deliveryLabel(message.state))")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(
+                                    message.state == .delivered || message.state == .relayAccepted
+                                        ? EasyChatTheme.sage(scheme)
+                                        : EasyChatTheme.textSecondary(scheme)
+                                )
+                        }
                     } else {
-                        Text("已存本机")
-                            .font(.caption2)
+                        Text("· 已存本机")
+                            .font(.caption2.weight(.medium))
                             .foregroundStyle(EasyChatTheme.sage(scheme))
                     }
                 }
-                .foregroundStyle(EasyChatTheme.textSecondary(scheme))
             }
 
             if !message.isOutgoing { Spacer(minLength: 48) }
@@ -315,15 +585,18 @@ public struct ChatRoomView: View {
         let isOut = message.isOutgoing
         let fg: Color = isOut ? EasyChatTheme.onPrimaryContainer(scheme) : EasyChatTheme.textPrimary(scheme)
         let bg: Color = isOut ? EasyChatTheme.primaryContainer(scheme) : EasyChatTheme.surface(scheme)
+        let shape = EasyChatTheme.bubbleShape(isOutgoing: isOut)
 
         switch message.content {
         case .text(let text):
             Text(text)
                 .font(.body)
+                .lineSpacing(3)
                 .foregroundStyle(fg)
+                .textSelection(.enabled)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                .background(bg, in: RoundedRectangle(cornerRadius: EasyChatTheme.bubbleRadius))
+                .background(bg, in: shape)
 
         case .image(let record):
             Button {
@@ -332,8 +605,10 @@ public struct ChatRoomView: View {
                 ImageMessageBubble(store: store, record: record, isOutgoing: isOut)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("图片 \(record.fileName)，\(formatByteSize(record.sizeBytes))，轻点查看大图")
 
         case .voice(let record):
+            let isPlaying = (store.voiceRecorder.playingMessageID == message.msgID)
             Button {
                 Task {
                     if let bytes = await store.loadAttachmentBytes(for: record) {
@@ -342,19 +617,24 @@ public struct ChatRoomView: View {
                 }
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: store.voiceRecorder.playingMessageID == message.msgID ? "pause.fill" : "play.fill")
-                    Capsule()
-                        .fill(fg.opacity(0.45))
-                        .frame(width: 72, height: 6)
-                    Text("0:\(String(format: "%02d", max(1, Int((record.durationSeconds ?? 1).rounded()))))")
-                        .font(.caption.monospacedDigit())
+                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                        .font(.subheadline.weight(.bold))
+                        .frame(width: 16)
+                    VoiceWaveformView(
+                        color: fg,
+                        isPlaying: isPlaying,
+                        reduceMotion: reduceMotion
+                    )
+                    Text(formatMediaDuration(record.durationSeconds ?? 1))
+                        .font(.caption.weight(.semibold).monospacedDigit())
                 }
                 .foregroundStyle(fg)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                .background(bg, in: RoundedRectangle(cornerRadius: EasyChatTheme.bubbleRadius))
+                .background(bg, in: Capsule())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("\(isPlaying ? "暂停" : "播放")语音消息，时长 \(formatMediaDuration(record.durationSeconds ?? 1))")
 
         case .video(let record):
             Button {
@@ -363,6 +643,7 @@ public struct ChatRoomView: View {
                 VideoMessageBubble(store: store, record: record, isOutgoing: isOut)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("视频 \(record.fileName)，\(formatByteSize(record.sizeBytes))，轻点播放")
 
         case .document(let record):
             Button {
@@ -371,8 +652,11 @@ public struct ChatRoomView: View {
                 DocumentMessageBubble(record: record, isOutgoing: isOut)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("文件 \(record.fileName)，\(formatByteSize(record.sizeBytes))，轻点预览")
         }
     }
+
+    // MARK: - 交互动作
 
     private func sendDraft() {
         let text = draftText
@@ -380,24 +664,24 @@ public struct ChatRoomView: View {
         Task { await store.sendText(text) }
     }
 
-    private func toggleVoiceRecording() {
-        if store.voiceRecorder.isRecording {
-            if let result = store.voiceRecorder.stopRecording() {
-                Task {
-                    await store.sendAttachment(
-                        data: result.data,
-                        fileName: "voice-\(Int(Date().timeIntervalSince1970)).m4a",
-                        mimeType: "audio/m4a",
-                        kind: .audio,
-                        duration: result.duration
-                    )
-                }
-            }
-        } else {
-            do {
-                try store.voiceRecorder.startRecording()
-            } catch {
-                store.errorBanner = "无法启动录音：\(error.localizedDescription)"
+    private func startVoiceRecording() {
+        do {
+            try store.voiceRecorder.startRecording()
+        } catch {
+            store.errorBanner = "无法启动录音：\(error.localizedDescription)"
+        }
+    }
+
+    private func stopAndSendVoiceRecording() {
+        if let result = store.voiceRecorder.stopRecording() {
+            Task {
+                await store.sendAttachment(
+                    data: result.data,
+                    fileName: "voice-\(Int(Date().timeIntervalSince1970)).m4a",
+                    mimeType: "audio/m4a",
+                    kind: .audio,
+                    duration: result.duration
+                )
             }
         }
     }
@@ -519,16 +803,58 @@ public struct ChatRoomView: View {
         case .sending: return "加密发送中"
         case .relayAccepted: return "已送中转"
         case .delivered: return "对方已存本地"
-        case .failed: return "待重试 (Outbox)"
+        case .failed: return "发送失败"
         }
     }
 
-    private func formatTimestamp(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm"
-        return f.string(from: date)
+    private func copyTextToPasteboard(_ text: String) {
+        #if os(iOS)
+        UIPasteboard.general.string = text
+        #else
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        #endif
     }
 }
+
+// MARK: - Stitch 多柱语音波形视图
+
+private struct VoiceWaveformView: View {
+    let color: Color
+    let isPlaying: Bool
+    let reduceMotion: Bool
+
+    private let heights: [CGFloat] = [7, 13, 18, 10, 16, 12, 19, 9, 14]
+    @State private var pulse = false
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(Array(heights.enumerated()), id: \.offset) { idx, h in
+                let animatedH: CGFloat = (isPlaying && !reduceMotion)
+                    ? (pulse ? max(6, 22 - h) : h)
+                    : h
+                Capsule()
+                    .fill(color.opacity(isPlaying ? 0.95 : 0.72))
+                    .frame(width: 2.5, height: animatedH)
+                    .animation(
+                        (isPlaying && !reduceMotion)
+                            ? .easeInOut(duration: 0.42).repeatForever(autoreverses: true).delay(Double(idx % 3) * 0.1)
+                            : .default,
+                        value: pulse
+                    )
+            }
+        }
+        .frame(height: 20)
+        .onAppear {
+            pulse = isPlaying
+        }
+        .onChange(of: isPlaying) { _, playing in
+            pulse = playing
+        }
+    }
+}
+
+// MARK: - Stitch 卡片式图片气泡（图 + 暖底信息条）
 
 private struct ImageMessageBubble: View {
     @Environment(\.colorScheme) private var scheme
@@ -543,46 +869,51 @@ private struct ImageMessageBubble: View {
     private var bg: Color { isOutgoing ? EasyChatTheme.primaryContainer(scheme) : EasyChatTheme.surface(scheme) }
 
     var body: some View {
+        let shape = EasyChatTheme.bubbleShape(isOutgoing: isOutgoing)
         Group {
             if let thumbnail {
                 let size = fittedMediaSize(
                     pixelWidth: thumbnail.pixelWidth,
                     pixelHeight: thumbnail.pixelHeight,
-                    maxWidth: 230,
-                    maxHeight: 240,
-                    minWidth: 120,
-                    minHeight: 96
+                    maxWidth: 256,
+                    maxHeight: 230,
+                    minWidth: 168,
+                    minHeight: 112
                 )
-                ZStack(alignment: .bottomTrailing) {
+                VStack(spacing: 0) {
                     Image(decorative: thumbnail.cgImage, scale: 1.0)
                         .resizable()
                         .scaledToFill()
                         .frame(width: size.width, height: size.height)
                         .clipped()
-                    Text(formatByteSize(record.sizeBytes))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Color.black.opacity(0.55), in: Capsule())
-                        .padding(7)
+
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(EasyChatTheme.sage(scheme))
+                        Text("原图已存本机")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(EasyChatTheme.sage(scheme))
+                        Spacer(minLength: 4)
+                        Text(formatByteSize(record.sizeBytes))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .frame(width: size.width)
+                    .background(EasyChatTheme.surfaceLow(scheme))
                 }
-                .clipShape(RoundedRectangle(cornerRadius: EasyChatTheme.bubbleRadius))
-                .overlay(
-                    RoundedRectangle(cornerRadius: EasyChatTheme.bubbleRadius)
-                        .stroke(EasyChatTheme.outline(scheme), lineWidth: 1)
-                )
+                .clipShape(shape)
+                .overlay(shape.stroke(EasyChatTheme.outline(scheme), lineWidth: 1))
             } else if isLoading {
                 ZStack {
-                    RoundedRectangle(cornerRadius: EasyChatTheme.bubbleRadius)
+                    shape
                         .fill(EasyChatTheme.surface(scheme))
-                        .frame(width: 180, height: 135)
+                        .frame(width: 200, height: 145)
                     ProgressView()
                 }
-                .overlay(
-                    RoundedRectangle(cornerRadius: EasyChatTheme.bubbleRadius)
-                        .stroke(EasyChatTheme.outline(scheme), lineWidth: 1)
-                )
+                .overlay(shape.stroke(EasyChatTheme.outline(scheme), lineWidth: 1))
             } else {
                 HStack(spacing: 10) {
                     Image(systemName: "photo.fill")
@@ -599,7 +930,7 @@ private struct ImageMessageBubble: View {
                 }
                 .foregroundStyle(fg)
                 .padding(12)
-                .background(bg, in: RoundedRectangle(cornerRadius: EasyChatTheme.bubbleRadius))
+                .background(bg, in: shape)
             }
         }
         .task(id: record.localRelativePath) {
@@ -622,6 +953,8 @@ private struct ImageMessageBubble: View {
     }
 }
 
+// MARK: - Stitch 卡片式视频气泡（封面 + 播放键 + 暖底信息条）
+
 private struct VideoMessageBubble: View {
     @Environment(\.colorScheme) private var scheme
     @Bindable var store: AppStore
@@ -635,76 +968,82 @@ private struct VideoMessageBubble: View {
     private var bg: Color { isOutgoing ? EasyChatTheme.primaryContainer(scheme) : EasyChatTheme.surface(scheme) }
 
     var body: some View {
+        let shape = EasyChatTheme.bubbleShape(isOutgoing: isOutgoing)
         Group {
             if let thumbnail {
                 let ratio = CGFloat(max(1, thumbnail.pixelHeight)) / CGFloat(max(1, thumbnail.pixelWidth))
-                let height = min(220, max(140, (230 * ratio).rounded()))
-                ZStack {
-                    Image(decorative: thumbnail.cgImage, scale: 1.0)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 230, height: height)
-                        .clipped()
+                let height = min(200, max(136, (256 * ratio).rounded()))
+                VStack(spacing: 0) {
+                    ZStack {
+                        Image(decorative: thumbnail.cgImage, scale: 1.0)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 256, height: height)
+                            .clipped()
 
-                    LinearGradient(
-                        colors: [.clear, Color.black.opacity(0.72)],
-                        startPoint: .center,
-                        endPoint: .bottom
-                    )
+                        Circle()
+                            .fill(Color.black.opacity(0.58))
+                            .frame(width: 44, height: 44)
+                            .overlay(
+                                Image(systemName: "play.fill")
+                                    .font(.headline)
+                                    .foregroundStyle(.white)
+                                    .offset(x: 1)
+                            )
 
-                    Circle()
-                        .fill(Color.black.opacity(0.55))
-                        .frame(width: 44, height: 44)
-                        .overlay(
-                            Image(systemName: "play.fill")
-                                .font(.headline)
-                                .foregroundStyle(.white)
-                                .offset(x: 1)
-                        )
-
-                    VStack {
-                        Spacer()
-                        HStack(spacing: 6) {
-                            Text(record.fileName)
-                                .font(.caption2.weight(.medium))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer(minLength: 4)
-                            if let secs = thumbnail.durationSeconds ?? record.durationSeconds {
-                                Text(formatMediaDuration(secs))
-                                    .font(.caption2.monospacedDigit())
+                        if let secs = thumbnail.durationSeconds ?? record.durationSeconds {
+                            VStack {
+                                Spacer()
+                                HStack {
+                                    Spacer()
+                                    Text(formatMediaDuration(secs))
+                                        .font(.caption2.weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(Color.black.opacity(0.65), in: Capsule())
+                                        .padding(8)
+                                }
                             }
-                            Text(formatByteSize(record.sizeBytes))
-                                .font(.caption2.monospacedDigit())
-                                .opacity(0.9)
                         }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
                     }
+                    .frame(width: 256, height: height)
+
+                    HStack(spacing: 6) {
+                        Image(systemName: "video.fill")
+                            .font(.caption2)
+                            .foregroundStyle(EasyChatTheme.sage(scheme))
+                        Text("\(record.fileName) · 已存本机")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(EasyChatTheme.textPrimary(scheme))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        Text(formatByteSize(record.sizeBytes))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+                            .fixedSize()
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .frame(width: 256)
+                    .background(EasyChatTheme.surfaceLow(scheme))
                 }
-                .frame(width: 230, height: height)
-                .clipShape(RoundedRectangle(cornerRadius: EasyChatTheme.bubbleRadius))
-                .overlay(
-                    RoundedRectangle(cornerRadius: EasyChatTheme.bubbleRadius)
-                        .stroke(EasyChatTheme.outline(scheme), lineWidth: 1)
-                )
+                .clipShape(shape)
+                .overlay(shape.stroke(EasyChatTheme.outline(scheme), lineWidth: 1))
             } else if isLoading {
                 ZStack {
-                    RoundedRectangle(cornerRadius: EasyChatTheme.bubbleRadius)
+                    shape
                         .fill(EasyChatTheme.surface(scheme))
-                        .frame(width: 230, height: 148)
+                        .frame(width: 256, height: 150)
                     ProgressView()
                 }
-                .overlay(
-                    RoundedRectangle(cornerRadius: EasyChatTheme.bubbleRadius)
-                        .stroke(EasyChatTheme.outline(scheme), lineWidth: 1)
-                )
+                .overlay(shape.stroke(EasyChatTheme.outline(scheme), lineWidth: 1))
             } else {
                 HStack(spacing: 10) {
                     ZStack {
                         RoundedRectangle(cornerRadius: 10)
-                            .fill(isOutgoing ? Color.white.opacity(0.18) : EasyChatTheme.primaryContainer(scheme).opacity(0.12))
+                            .fill(isOutgoing ? fg.opacity(0.18) : EasyChatTheme.brandTerracotta(scheme).opacity(0.14))
                             .frame(width: 42, height: 42)
                         Image(systemName: "play.fill")
                             .font(.headline)
@@ -722,7 +1061,7 @@ private struct VideoMessageBubble: View {
                 }
                 .foregroundStyle(fg)
                 .padding(12)
-                .background(bg, in: RoundedRectangle(cornerRadius: EasyChatTheme.bubbleRadius))
+                .background(bg, in: shape)
             }
         }
         .task(id: record.localRelativePath) {
@@ -745,6 +1084,8 @@ private struct VideoMessageBubble: View {
     }
 }
 
+// MARK: - 文档气泡
+
 private struct DocumentMessageBubble: View {
     @Environment(\.colorScheme) private var scheme
     let record: AttachmentRecord
@@ -755,37 +1096,42 @@ private struct DocumentMessageBubble: View {
 
     var body: some View {
         let meta = fileTypeMetadata(for: record.fileName)
+        let shape = EasyChatTheme.bubbleShape(isOutgoing: isOutgoing)
         HStack(spacing: 12) {
             VStack(spacing: 2) {
                 Image(systemName: meta.icon)
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.system(size: 16, weight: .semibold))
                 Text(meta.badge)
                     .font(.system(size: 8.5, weight: .bold))
                     .lineLimit(1)
             }
-            .foregroundStyle(isOutgoing ? .white : meta.accentColor)
+            .foregroundStyle(isOutgoing ? fg : meta.accentColor)
             .frame(width: 44, height: 44)
             .background(
-                isOutgoing ? Color.white.opacity(0.2) : meta.accentColor.opacity(0.14),
+                isOutgoing ? fg.opacity(0.16) : meta.accentColor.opacity(0.14),
                 in: RoundedRectangle(cornerRadius: 10)
             )
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(record.fileName)
-                    .font(.subheadline.weight(.medium))
+                    .font(.subheadline.weight(.semibold))
                     .lineLimit(2)
                     .truncationMode(.middle)
                     .multilineTextAlignment(.leading)
-                Text("\(meta.label) · \(formatByteSize(record.sizeBytes))")
+                Text("\(formatByteSize(record.sizeBytes)) · \(meta.label) · 已存本机")
                     .font(.caption2.monospacedDigit())
                     .opacity(0.85)
+                    .lineLimit(1)
             }
             Spacer(minLength: 0)
         }
         .foregroundStyle(fg)
-        .frame(minWidth: 190, maxWidth: 256, alignment: .leading)
+        .frame(minWidth: 210, maxWidth: 272, alignment: .leading)
         .padding(12)
-        .background(bg, in: RoundedRectangle(cornerRadius: EasyChatTheme.bubbleRadius))
+        .background(bg, in: shape)
+        .overlay(
+            shape.stroke(isOutgoing ? Color.clear : EasyChatTheme.outline(scheme), lineWidth: 1)
+        )
     }
 }
 
@@ -831,7 +1177,7 @@ private func fileTypeMetadata(for fileName: String) -> FileTypeMeta {
     case "PPT", "PPTX":
         return FileTypeMeta(badge: "PPT", label: "演示文稿", icon: "play.rectangle.fill", accentColor: Color(hex: 0xD97706))
     case "MD", "MARKDOWN":
-        return FileTypeMeta(badge: "MD", label: "Markdown 文档", icon: "doc.plaintext.fill", accentColor: Color(hex: 0x4D7C0F))
+        return FileTypeMeta(badge: "MD", label: "Markdown", icon: "doc.plaintext.fill", accentColor: Color(hex: 0x4D7C0F))
     case "TXT", "LOG", "JSON", "XML", "YAML", "YML":
         return FileTypeMeta(badge: ext, label: "文本文件", icon: "doc.text.fill", accentColor: Color(hex: 0x57534E))
     case "ZIP", "RAR", "7Z", "TAR", "GZ":

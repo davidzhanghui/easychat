@@ -52,6 +52,11 @@ public struct FilePreviewView: View {
     @State private var imageScale: CGFloat = 1.0
     @State private var isLoading = true
     @State private var loadError: String?
+    @State private var showConfirmDelete = false
+    @State private var exportFeedback: String?
+    #if os(iOS)
+    @State private var shareFileURL: URL?
+    #endif
 
     public init(store: AppStore, message: ChatMessage) {
         self.store = store
@@ -77,12 +82,16 @@ public struct FilePreviewView: View {
 
                     previewBody(for: att)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    bottomActionBar(for: att)
                 }
             }
             .padding(.top, 12)
-            .padding(.bottom, 10)
             .background(EasyChatTheme.background(scheme))
-            .navigationTitle("文件预览")
+            .navigationTitle("本地文件预览")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
@@ -90,8 +99,20 @@ public struct FilePreviewView: View {
             }
         }
         #if os(macOS)
-        .frame(minWidth: 680, minHeight: 540)
+        .frame(minWidth: 680, minHeight: 560)
         #endif
+        .alert("从本机永久删除该文件？", isPresented: $showConfirmDelete) {
+            Button("取消", role: .cancel) {}
+            Button("永久删除", role: .destructive) {
+                let id = message.msgID
+                Task {
+                    await store.deleteLocalMessage(msgID: id)
+                    dismiss()
+                }
+            }
+        } message: {
+            Text("服务端无文件副本，从本机加密库永久删除后无法恢复。")
+        }
         .task {
             await loadPreview()
         }
@@ -106,6 +127,12 @@ public struct FilePreviewView: View {
                 player = nil
             }
             cleanupTempFile()
+            #if os(iOS)
+            if let shareFileURL {
+                try? FileManager.default.removeItem(at: shareFileURL)
+                self.shareFileURL = nil
+            }
+            #endif
         }
     }
 
@@ -129,8 +156,93 @@ public struct FilePreviewView: View {
         }
         .padding()
         .background(EasyChatTheme.card(scheme), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(EasyChatTheme.outline(scheme), lineWidth: 1))
         .padding(.horizontal)
     }
+
+    private func bottomActionBar(for att: AttachmentRecord) -> some View {
+        VStack(spacing: 8) {
+            Divider().overlay(EasyChatTheme.outline(scheme))
+            if let exportFeedback {
+                Text(exportFeedback)
+                    .font(.caption)
+                    .foregroundStyle(EasyChatTheme.sage(scheme))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+            }
+            HStack(spacing: 10) {
+                #if os(macOS)
+                Button {
+                    saveFileOnMacOS(att: att)
+                } label: {
+                    Label("保存至系统文件", systemImage: "square.and.arrow.down")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .foregroundStyle(rawData == nil ? EasyChatTheme.textSecondary(scheme) : EasyChatTheme.onPrimaryContainer(scheme))
+                        .background(
+                            rawData == nil ? EasyChatTheme.surfaceHigh(scheme) : EasyChatTheme.primaryContainer(scheme),
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(rawData == nil)
+                #else
+                if let url = tempFileURL ?? shareFileURL {
+                    ShareLink(item: url) {
+                        Label("保存或分享文件", systemImage: "square.and.arrow.up")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .foregroundStyle(EasyChatTheme.onPrimaryContainer(scheme))
+                            .background(EasyChatTheme.primaryContainer(scheme), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Label("保存或分享文件", systemImage: "square.and.arrow.up")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+                        .background(EasyChatTheme.surfaceHigh(scheme), in: Capsule())
+                }
+                #endif
+
+                Button {
+                    showConfirmDelete = true
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(EasyChatTheme.onDangerContainer(scheme))
+                        .frame(width: 44, height: 44)
+                        .background(EasyChatTheme.dangerContainer(scheme), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("从本机永久删除该文件")
+                .help("从本机永久删除该文件")
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 12)
+        }
+        .background(EasyChatTheme.surfaceLow(scheme))
+    }
+
+    #if os(macOS)
+    private func saveFileOnMacOS(att: AttachmentRecord) {
+        guard let data = rawData else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = att.fileName
+        panel.canCreateDirectories = true
+        panel.prompt = "保存文件"
+        guard panel.runModal() == .OK, let dst = panel.url else { return }
+        do {
+            try data.write(to: dst, options: .atomic)
+            exportFeedback = "已保存至：\(dst.lastPathComponent)"
+        } catch {
+            exportFeedback = "保存失败：\(error.localizedDescription)"
+        }
+    }
+    #endif
 
     @ViewBuilder
     private func previewBody(for att: AttachmentRecord) -> some View {
@@ -320,21 +432,41 @@ public struct FilePreviewView: View {
             self.player = avPlayer
 
         case .image, .pdf:
-            // PDF 与图片均直接从内存渲染，零明文临时文件
-            break
+            // PDF 与图片均直接从内存渲染，零明文临时文件；iOS 仅按需准备分享副本并在关闭时删除
+            #if os(iOS)
+            prepareShareCopyOnIOS(data: data, fileName: att.fileName)
+            #endif
 
         case .markdown, .html:
             self.previewMode = .rendered
             self.sourceText = Self.decodeText(from: data, allowLegacyEncodings: true) ?? ""
+            #if os(iOS)
+            prepareShareCopyOnIOS(data: data, fileName: att.fileName)
+            #endif
 
         case .plainText:
             let allowLegacy = Self.isExplicitTextExtension((att.fileName as NSString).pathExtension.lowercased())
             self.sourceText = Self.decodeText(from: data, allowLegacyEncodings: allowLegacy) ?? ""
+            #if os(iOS)
+            prepareShareCopyOnIOS(data: data, fileName: att.fileName)
+            #endif
 
         case .office, .binary:
             _ = writeTempFile(data: data, fileName: att.fileName, blobID: att.blobID)
         }
     }
+
+    #if os(iOS)
+    private func prepareShareCopyOnIOS(data: Data, fileName: String) {
+        let safeName = (fileName as NSString).lastPathComponent
+        let finalName = safeName.isEmpty ? "EasyChat-File" : safeName
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("easychat-share-\(UUID().uuidString)-\(finalName)")
+        if (try? data.write(to: url, options: .atomic)) != nil {
+            self.shareFileURL = url
+        }
+    }
+    #endif
 
     private func writeTempFile(data: Data, fileName: String, blobID: String) -> URL? {
         cleanupTempFile()
@@ -775,6 +907,7 @@ private final class SafeWebViewCoordinator: NSObject, WKNavigationDelegate {
     }
 }
 
+@MainActor
 private func makeSafeWKWebView(allowsJavaScript: Bool, isDark: Bool, coordinator: SafeWebViewCoordinator) -> WKWebView {
     let config = WKWebViewConfiguration()
     config.websiteDataStore = .nonPersistent()

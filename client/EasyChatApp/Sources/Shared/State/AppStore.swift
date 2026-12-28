@@ -19,9 +19,21 @@ import SwiftUI
 @Observable
 public final class AppStore {
     // 主题与导航
-    public var preferredColorScheme: ColorScheme?
+    public var preferredColorScheme: ColorScheme? {
+        didSet {
+            let defaults = UserDefaults.standard
+            switch preferredColorScheme {
+            case .light: defaults.set("light", forKey: Self.colorSchemeStorageKey)
+            case .dark: defaults.set("dark", forKey: Self.colorSchemeStorageKey)
+            case .none: defaults.removeObject(forKey: Self.colorSchemeStorageKey)
+            @unknown default: break
+            }
+        }
+    }
+    private static let colorSchemeStorageKey = "easychat.preferredColorScheme"
     public var selectedConversationID: String?
     public var activeSheet: AppModal?
+    public var searchFocusTrigger: Int = 0
 
     // 核心状态
     public private(set) var isReady = false
@@ -37,7 +49,9 @@ public final class AppStore {
     )
     public private(set) var nodeStatus: RelayNodeStatus = RelayNodeStatus(serverURL: "http://127.0.0.1:8080")
     public private(set) var lastPairCode: String?
+    public private(set) var lastPairCodeIsOfflinePreview = false
     public private(set) var nearbyPeers: [NearbyPeer] = []
+    public private(set) var isNearbyAdvertising = false
     public private(set) var nearbyStatusText: String = "未开启广播"
     public private(set) var localMigrationCode: String = NearbyPairingCipher.generatePairingCode()
     public var serverURLInput: String = "http://127.0.0.1:8080"
@@ -79,7 +93,13 @@ public final class AppStore {
         }
     }
 
-    public init() {}
+    public init() {
+        switch UserDefaults.standard.string(forKey: Self.colorSchemeStorageKey) {
+        case "light": self.preferredColorScheme = .light
+        case "dark": self.preferredColorScheme = .dark
+        default: self.preferredColorScheme = nil
+        }
+    }
 
     public func bootstrap() async {
         guard !isReady else { return }
@@ -229,6 +249,40 @@ public final class AppStore {
         } catch {
             try? await vault.updateChatMessageState(msgID: msgID, state: .failed)
             errorBanner = "消息已暂存本机 Outbox，待节点恢复后重试：\(error.localizedDescription)"
+            await refreshFromVault()
+        }
+    }
+
+    /// 重试发送此前失败的本机 Outbox 文本消息（不产生重复气泡）。
+    public func retryFailedTextMessage(_ message: ChatMessage) async {
+        guard !restoring, message.isOutgoing, message.state == .failed else { return }
+        guard case .text(let text) = message.content else { return }
+        guard let contact = contacts.first(where: { $0.mailboxID == message.conversationID }),
+              let vault,
+              let me = identitySecrets else { return }
+        activeOperations += 1
+        defer { activeOperations -= 1 }
+
+        do {
+            try await vault.updateChatMessageState(msgID: message.msgID, state: .sending)
+            await refreshFromVault()
+
+            let payload = try JSONEncoder().encode(MessageContent.text(text))
+            let cipher = try await encryptAndCommit(payload, for: contact, me: me, vault: vault)
+            let env = RelayEnvelope(
+                msgID: message.msgID,
+                recipientMailboxID: contact.mailboxID,
+                senderMailboxID: me.identity.mailboxID,
+                messageType: cipher.type,
+                ciphertext: cipher.body
+            )
+            let ack = try await relayClient.sendEnvelope(env, deliveryToken: contact.deliveryToken)
+            try await vault.updateChatMessageState(msgID: message.msgID, state: .relayAccepted)
+            statusBanner = "已重发并加密送达中转（序号 #\(ack.inboxSeq)）"
+            await refreshFromVault()
+        } catch {
+            try? await vault.updateChatMessageState(msgID: message.msgID, state: .failed)
+            errorBanner = "重试发送失败：\(error.localizedDescription)"
             await refreshFromVault()
         }
     }
@@ -398,16 +452,18 @@ public final class AppStore {
             _ = try await relayClient.registerDeliveryToken(dt)
             let resp = try await relayClient.createPairCode(payload: payload)
             lastPairCode = resp.code
+            lastPairCodeIsOfflinePreview = false
             statusBanner = "临时连接码已生成，10 分钟内有效且仅可使用一次"
         } catch {
-            // 若中转服务暂未启动，仍生成本地演示码方便界面预览
+            // 若中转服务暂未启动，仍生成本地演示码并明确标示离线状态，避免误分享
             let raw = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).uppercased()
             lastPairCode = "EC-\(raw.prefix(4))-\(raw.suffix(4))"
-            errorBanner = "当前未连接中转节点，已生成离线预览码：\(error.localizedDescription)"
+            lastPairCodeIsOfflinePreview = true
+            errorBanner = "当前未连接中转节点，连接码暂不可用于配对：\(error.localizedDescription)"
         }
     }
 
-    public func claimPairingCode(_ code: String) async {
+    public func claimPairingCode(_ code: String, localAlias: String? = nil) async {
         guard !restoring else { return }
         activeOperations += 1
         defer { activeOperations -= 1 }
@@ -421,9 +477,11 @@ public final class AppStore {
                 return
             }
             let existingUnread = await vault.contact(mailboxID: peer.mailboxID)?.unreadCount ?? 0
+            let customAlias = localAlias?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let finalName = customAlias.isEmpty ? peer.displayName : customAlias
             let contact = ContactRecord(
                 mailboxID: peer.mailboxID,
-                displayName: peer.displayName,
+                displayName: finalName,
                 ed25519PublicKey: peer.ed25519PublicKey,
                 keyAgreementPublicKey: peer.keyAgreementPublicKey,
                 deliveryToken: peer.deliveryToken,
@@ -739,6 +797,34 @@ public final class AppStore {
         }
     }
 
+    public func deleteLocalMessage(msgID: String) async {
+        guard let vault else { return }
+        do {
+            let freed = try await vault.deleteMessage(msgID: msgID)
+            await MediaThumbnailCache.shared.clear()
+            await refreshFromVault()
+            statusBanner = freed > 0
+                ? "已从本机永久删除该文件（释放 \(formatByteSize(freed))）"
+                : "已从本机删除该条记录"
+        } catch {
+            errorBanner = "删除本地文件失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func purgeAllMediaCache() async {
+        guard let vault else { return }
+        do {
+            let freed = try await vault.purgeAllMediaCache()
+            await MediaThumbnailCache.shared.clear()
+            await refreshFromVault()
+            statusBanner = freed > 0
+                ? "已清理全部本地媒体缓存 \(formatByteSize(freed))，文本消息已保留"
+                : "当前暂无可清理的本地媒体缓存"
+        } catch {
+            errorBanner = "清理本地媒体缓存失败：\(error.localizedDescription)"
+        }
+    }
+
     // MARK: - `.ecbk` 加密备份导出 / 导入
 
     public func exportEncryptedBackup(passphrase: String) async throws -> Data {
@@ -780,10 +866,20 @@ public final class AppStore {
     // MARK: - 局域网近场发现
 
     public func toggleNearbyAdvertising() {
+        if isNearbyAdvertising {
+            nearbyService.stopAdvertising()
+            isNearbyAdvertising = false
+            nearbyStatusText = "已停止广播"
+            return
+        }
         let name = identitySecrets?.identity.displayName ?? "EasyChat"
+        isNearbyAdvertising = true
         nearbyService.startAdvertising(deviceName: "\(name)-\(localMigrationCode)") { [weak self] msg in
             Task { @MainActor in
                 self?.nearbyStatusText = msg
+                if msg.contains("失败") || msg.contains("异常") {
+                    self?.isNearbyAdvertising = false
+                }
             }
         }
     }

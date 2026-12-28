@@ -82,13 +82,16 @@ public struct CameraQRScannerSheet: View {
                         .stroke(EasyChatTheme.primaryContainer(scheme), lineWidth: 3)
                         .frame(width: 240, height: 240)
                         .shadow(color: .black.opacity(0.45), radius: 12)
+                        .accessibilityHidden(true)
                     Spacer()
                     Text(statusMessage)
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
-                        .background(Color.black.opacity(0.65), in: Capsule())
+                        .background(Color.black.opacity(0.68), in: Capsule())
+                        .padding(.horizontal, 20)
                         .padding(.bottom, 28)
                 }
             }
@@ -102,7 +105,9 @@ public struct CameraQRScannerSheet: View {
                 }
             }
         }
-        .frame(minWidth: 420, minHeight: 420)
+        #if os(macOS)
+        .frame(minWidth: 460, minHeight: 460)
+        #endif
     }
 
     private func handleCode(_ raw: String) {

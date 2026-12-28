@@ -70,6 +70,22 @@ public final class VoiceRecorder: NSObject {
         return (data, dur)
     }
 
+    public func cancelRecording() {
+        timer?.invalidate()
+        timer = nil
+        recorder?.stop()
+        recorder = nil
+        isRecording = false
+        recordingDuration = 0
+        if let url = recordingURL {
+            try? FileManager.default.removeItem(at: url)
+            recordingURL = nil
+        }
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        #endif
+    }
+
     public func togglePlayback(messageID: String, data: Data) {
         if playingMessageID == messageID {
             player?.stop()

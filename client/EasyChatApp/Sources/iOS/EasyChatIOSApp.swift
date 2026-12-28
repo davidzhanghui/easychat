@@ -28,28 +28,32 @@ private struct RootIOSView: View {
     @State private var path: [String] = []
 
     var body: some View {
-        Group {
-            if !store.isReady {
-                ProgressView("正在解锁本机加密库…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(EasyChatTheme.background(scheme))
-            } else if store.identitySecrets == nil {
-                OnboardingView(store: store)
-            } else {
-                NavigationStack(path: $path) {
-                    ChatListView(store: store) { contact in
-                        Task {
-                            await store.selectConversation(contact.mailboxID)
-                            path.append(contact.mailboxID)
+        ZStack {
+            Group {
+                if !store.isReady {
+                    ProgressView("正在解锁本机加密库…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(EasyChatTheme.background(scheme))
+                } else if store.identitySecrets == nil {
+                    OnboardingView(store: store)
+                } else {
+                    NavigationStack(path: $path) {
+                        ChatListView(store: store, isDesktopSidebar: false) { contact in
+                            Task {
+                                await store.selectConversation(contact.mailboxID)
+                                path.append(contact.mailboxID)
+                            }
                         }
-                    }
-                    .navigationDestination(for: String.self) { mailboxID in
-                        if let contact = store.contacts.first(where: { $0.mailboxID == mailboxID }) {
-                            ChatRoomView(store: store, contact: contact, showBackButton: false)
+                        .navigationDestination(for: String.self) { mailboxID in
+                            if let contact = store.contacts.first(where: { $0.mailboxID == mailboxID }) {
+                                ChatRoomView(store: store, contact: contact, showBackButton: false)
+                            }
                         }
                     }
                 }
             }
+
+            StatusToastOverlay(message: $store.statusBanner)
         }
         .sheet(item: $store.activeSheet) { modal in
             switch modal {

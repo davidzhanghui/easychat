@@ -175,4 +175,68 @@ extension VaultAndClientTests {
         XCTAssertEqual(restoredFile, Data([2]))
         XCTAssertEqual(restoredState, Data([2]))
     }
+
+    func testDeleteSingleMessageAndPurgeAllMediaCache() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("easychat-del-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = try EncryptedVaultStore(baseDirectory: root, masterKeyProvider: InMemoryMasterKeyProvider())
+        let contact = ContactRecord(
+            mailboxID: "peer-1",
+            displayName: "林夏",
+            ed25519PublicKey: Data(repeating: 3, count: 32),
+            keyAgreementPublicKey: Data(repeating: 4, count: 32),
+            deliveryToken: "dt-1234567890"
+        )
+        try await vault.upsertContact(contact)
+        let imgPath = try await vault.writeEncryptedAttachment(blobID: "b-img", data: Data("IMG".utf8))
+        let docPath = try await vault.writeEncryptedAttachment(blobID: "b-doc", data: Data("DOC".utf8))
+
+        try await vault.appendChatMessage(ChatMessage(
+            msgID: "m-text",
+            conversationID: "peer-1",
+            isOutgoing: false,
+            content: .text("保留的文本"),
+            state: .delivered
+        ))
+        try await vault.appendChatMessage(ChatMessage(
+            msgID: "m-img",
+            conversationID: "peer-1",
+            isOutgoing: false,
+            content: .image(AttachmentRecord(
+                blobID: "b-img",
+                kind: .image,
+                fileName: "a.jpg",
+                mimeType: "image/jpeg",
+                sizeBytes: 2048,
+                localRelativePath: imgPath
+            )),
+            state: .delivered
+        ))
+        try await vault.appendChatMessage(ChatMessage(
+            msgID: "m-doc",
+            conversationID: "peer-1",
+            isOutgoing: true,
+            content: .document(AttachmentRecord(
+                blobID: "b-doc",
+                kind: .document,
+                fileName: "b.pdf",
+                mimeType: "application/pdf",
+                sizeBytes: 4096,
+                localRelativePath: docPath
+            )),
+            state: .delivered
+        ))
+
+        let freedSingle = try await vault.deleteMessage(msgID: "m-img")
+        XCTAssertEqual(freedSingle, 2048)
+        let hasDeletedImg = await vault.hasMessage(msgID: "m-img")
+        XCTAssertFalse(hasDeletedImg)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("attachments/\(imgPath)").path))
+
+        let freedMedia = try await vault.purgeAllMediaCache()
+        XCTAssertEqual(freedMedia, 4096)
+        let remaining = await vault.chatMessages(conversationID: "peer-1")
+        XCTAssertEqual(remaining.map(\.msgID), ["m-text"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("attachments/\(docPath)").path))
+    }
 }

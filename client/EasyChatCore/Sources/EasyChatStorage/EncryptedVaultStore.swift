@@ -531,6 +531,53 @@ public actor EncryptedVaultStore: LocalMessageStore {
         return removedBytes
     }
 
+    /// 删除单条本地消息及其关联的本机加密附件文件（不触及服务端，服务端本就零留存）。
+    public func deleteMessage(msgID: String) throws -> Int64 {
+        guard let idx = snapshot.messages.firstIndex(where: { $0.msgID == msgID }) else {
+            return 0
+        }
+        let target = snapshot.messages.remove(at: idx)
+        var removedBytes: Int64 = 0
+        if let att = target.content.attachment {
+            removedBytes = att.sizeBytes
+            if !att.localRelativePath.isEmpty,
+               !att.localRelativePath.contains(".."),
+               !att.localRelativePath.contains("/") {
+                let url = attachmentsDirectory.appendingPathComponent(att.localRelativePath)
+                try? FileManager.default.removeItem(at: url)
+            }
+        } else if case .text(let s) = target.content {
+            removedBytes = Int64(s.utf8.count)
+        }
+        try persistIndex()
+        return removedBytes
+    }
+
+    /// 一键清理全部会话的本地媒体缓存（图片、视频、语音、文档），保留纯文本对话与联系人。
+    public func purgeAllMediaCache() throws -> Int64 {
+        let fm = FileManager.default
+        var removedBytes: Int64 = 0
+        var kept: [ChatMessage] = []
+        kept.reserveCapacity(snapshot.messages.count)
+
+        for msg in snapshot.messages {
+            if let att = msg.content.attachment {
+                removedBytes += att.sizeBytes
+                if !att.localRelativePath.isEmpty,
+                   !att.localRelativePath.contains(".."),
+                   !att.localRelativePath.contains("/") {
+                    let url = attachmentsDirectory.appendingPathComponent(att.localRelativePath)
+                    try? fm.removeItem(at: url)
+                }
+            } else {
+                kept.append(msg)
+            }
+        }
+        snapshot.messages = kept
+        try persistIndex()
+        return removedBytes
+    }
+
     // MARK: - 备份导出与导入
 
     public func exportBackupPayload() -> BackupArchivePayload? {

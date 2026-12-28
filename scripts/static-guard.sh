@@ -38,7 +38,7 @@ if ((${#FILES[@]} > 0)); then
   for f in "${FILES[@]}"; do
     [[ ! -e "$f" ]] && continue
     case "$f" in
-      *.DS_Store|.commandcode/*|*/.commandcode/*|*.p12|*.pem|*.key|*.mobileprovision|*.db|*.db-wal|*.db-shm|*.sqlite|*.sqlite3|*.ecbk|*.rnbk)
+      *.DS_Store|.commandcode/*|*/.commandcode/*|*.p12|*.pem|*.key|*.mobileprovision|*.db|*.db-wal|*.db-shm|*.sqlite|*.sqlite3|*.ecbk|*.rnbk|.tls_sha256.txt)
         fail "禁止提交敏感/临时文件: $f"
         ;;
       .env|.env.*|*/.env|*/.env.*)

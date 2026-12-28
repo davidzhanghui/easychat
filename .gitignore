@@ -1,0 +1,46 @@
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
+.commandcode/
+*.swp
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.p12
+*.pem
+*.key
+*.mobileprovision
+
+# Databases & Backups
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.ecbk
+*.rnbk
+
+# Server build artifacts
+server/bin/
+server/coverage.out
+
+# Client / Swift / Xcode build artifacts
+.build/
+client/EasyChatCore/.build/
+client/Vendor/LibSignalFfi.xcframework/
+client/Vendor/*.zip
+client/Vendor/libsignal/
+build/
+build.noindex/
+DerivedData/
+dist/
+*.xcresult
+*.xcodeproj/
+*.xcuserdata
+*.ipa
+*.dmg

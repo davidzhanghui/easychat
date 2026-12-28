@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+"$REPO_ROOT/scripts/static-guard.sh" --all
+
+# 按变更范围运行对应测试；若无上游分支则全量执行。
+CHANGED=""
+if git rev-parse --verify --quiet '@{u}' >/dev/null 2>&1; then
+  CHANGED="$(git diff --name-only '@{u}...HEAD' 2>/dev/null || true)"
+else
+  CHANGED="server/ client/"
+fi
+
+RUN_SERVER=0
+RUN_CLIENT=0
+if echo "$CHANGED" | grep -qE '^(server/|proto/|Makefile$)'; then
+  RUN_SERVER=1
+fi
+if echo "$CHANGED" | grep -qE '^(client/|proto/|Makefile$)'; then
+  RUN_CLIENT=1
+fi
+
+if (( RUN_SERVER == 1 )); then
+  echo "▶ [pre-push] 检测到服务端/协议变更，执行 make test-server"
+  make test-server
+fi
+if (( RUN_CLIENT == 1 )); then
+  echo "▶ [pre-push] 检测到客户端/协议变更，执行 make test-client"
+  make test-client
+fi
+
+echo "✅ [pre-push] 门禁校验通过"

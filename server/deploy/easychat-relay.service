@@ -1,0 +1,24 @@
+[Unit]
+Description=EasyChat (轻聊) Blind E2EE Relay Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=easychat
+Group=easychat
+EnvironmentFile=/etc/easychat/relayd.env
+ExecStart=/opt/easychat/relayd
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+
+# 安全加固
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/easychat
+
+[Install]
+WantedBy=multi-user.target

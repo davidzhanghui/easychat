@@ -1,0 +1,78 @@
+name: EasyChat
+options:
+  bundleIdPrefix: com.easychat
+  deploymentTarget:
+    iOS: "17.0"
+    macOS: "14.0"
+  createIntermediateGroups: true
+
+packages:
+  EasyChatCore:
+    path: ../EasyChatCore
+
+targets:
+  EasyChat-iOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/Shared
+      - path: Sources/iOS
+    dependencies:
+      - package: EasyChatCore
+        product: EasyChatDomain
+      - package: EasyChatCore
+        product: EasyChatCrypto
+      - package: EasyChatCore
+        product: EasyChatStorage
+      - package: EasyChatCore
+        product: EasyChatTransport
+    settings:
+      base:
+        PRODUCT_NAME: EasyChat
+        PRODUCT_BUNDLE_IDENTIFIER: com.easychat.ios
+        MARKETING_VERSION: 0.1.0
+        CURRENT_PROJECT_VERSION: 1
+        SWIFT_VERSION: 6.0
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: 轻聊
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: 轻聊需要使用麦克风录制端到端加密语音消息。
+        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: 轻聊需要访问相册以选择并加密发送图片或视频。
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: 轻聊使用局域网直连完成新旧设备近场加密换机迁移。
+        INFOPLIST_KEY_NSBonjourServices:
+          - _easychat-mig._tcp
+        CODE_SIGNING_ALLOWED: NO
+
+  EasyChat-macOS:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/Shared
+      - path: Sources/macOS
+    dependencies:
+      - package: EasyChatCore
+        product: EasyChatDomain
+      - package: EasyChatCore
+        product: EasyChatCrypto
+      - package: EasyChatCore
+        product: EasyChatStorage
+      - package: EasyChatCore
+        product: EasyChatTransport
+    settings:
+      base:
+        PRODUCT_NAME: EasyChat
+        PRODUCT_BUNDLE_IDENTIFIER: com.easychat.macos
+        MARKETING_VERSION: 0.1.0
+        CURRENT_PROJECT_VERSION: 1
+        SWIFT_VERSION: 6.0
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: EasyChat 轻聊
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: 轻聊需要使用麦克风录制端到端加密语音消息。
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: 轻聊使用局域网直连完成新旧设备近场加密换机迁移。
+        INFOPLIST_KEY_NSBonjourServices:
+          - _easychat-mig._tcp
+        ENABLE_APP_SANDBOX: NO
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGNING_ALLOWED: NO

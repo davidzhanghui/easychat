@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  repo-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check test file modifications (PR guard)
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch --no-tags --depth=50 origin "${{ github.base_ref }}" || true
+          CHANGED_TESTS=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- server/tests client/EasyChatCore/Tests 2>/dev/null || true)
+          if [ -n "$CHANGED_TESTS" ]; then
+            {
+              echo "### ⚠️ 本次 PR 修改了测试文件"
+              echo "请人工核对是否存在删除、跳过或弱化已有断言的情况，并确认 PR 描述中已说明理由："
+              echo '```text'
+              echo "$CHANGED_TESTS"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "本次 PR 未修改核心测试目录。"
+          fi
+
+      - name: Static & architecture guards
+        run: ./scripts/static-guard.sh --all
+
+  server-ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - name: Go format & vet
+        working-directory: server
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+
+      - name: Go unit & integration tests (race)
+        working-directory: server
+        run: go test -race -count=1 -cover ./...
+
+      - name: Cross-compile static linux/amd64 binary
+        working-directory: server
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/relayd-linux-amd64 ./cmd/relayd
+
+  client-ci:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Swift zero-warning build
+        working-directory: client/EasyChatCore
+        run: swift build -Xswiftc -warnings-as-errors
+
+      - name: Swift unit tests
+        working-directory: client/EasyChatCore
+        run: swift test -Xswiftc -warnings-as-errors

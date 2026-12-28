@@ -1,0 +1,102 @@
+syntax = "proto3";
+
+package easychat.v1;
+
+option go_package = "easychat/server/gen/easychatv1;easychatv1";
+
+// MessageType 对应 Signal Protocol 加密信封的密文类型
+enum MessageType {
+  MESSAGE_TYPE_UNSPECIFIED = 0;
+  MESSAGE_TYPE_PREKEY_SIGNAL = 1; // 首次 X3DH 建链消息
+  MESSAGE_TYPE_SIGNAL = 2;        // 后续 Double Ratchet 消息
+}
+
+// MediaKind 决定大文件大小配额上限
+enum MediaKind {
+  MEDIA_KIND_UNSPECIFIED = 0;
+  MEDIA_KIND_IMAGE = 1;     // 非视频，上限 50 MB
+  MEDIA_KIND_AUDIO = 2;     // 非视频，上限 50 MB
+  MEDIA_KIND_DOCUMENT = 3;  // 非视频，上限 50 MB
+  MEDIA_KIND_VIDEO = 4;     // 视频，上限 200 MB
+}
+
+// RelayEnvelope 是服务端可见的盲化信封（不包含任何明文内容与好友关系）
+message RelayEnvelope {
+  string msg_id = 1;               // 发送端生成的 UUIDv7，用于全链路幂等去重
+  string sender_mailbox_id = 2;    // 发送端信箱 ID（可选，或由 sealed sender 隐藏）
+  string recipient_mailbox_id = 3; // 接收端信箱 ID（路由目标）
+  bytes delivery_token = 4;        // 联系人级随机投递凭证，防未授权垃圾消息
+  MessageType message_type = 5;
+  bytes ciphertext = 6;            // Signal 加密后的密文字节
+  string attachment_key = 7;       // 可选：Cloudflare R2 临时密文对象键，签收时联动删除
+  int64 inbox_seq = 8;             // 服务端入库时分配的单调递增序号
+  int64 expires_at_unix = 9;       // 过期时间戳（<= created_at + 48h）
+  int64 created_at_unix = 10;      // 服务端入库时间戳
+}
+
+// AttachmentDescriptor 位于 E2EE 解密后的明文 MessagePayload 内部，服务端永不可见
+message AttachmentDescriptor {
+  string blob_id = 1;         // R2 临时对象 ID
+  MediaKind kind = 2;
+  string file_name = 3;
+  string mime_type = 4;
+  int64 plaintext_size = 5;   // 视频 <= 200 MiB，非视频 <= 50 MiB
+  int64 chunk_size = 6;       // 固定 10 MiB (10 * 1024 * 1024)
+  int32 part_count = 7;
+  bytes file_key = 8;         // 32 字节一次性对称主密钥
+  bytes file_sha256 = 9;      // 明文完整性哈希
+}
+
+// MessagePayload 经 Signal Protocol 加密后放入 RelayEnvelope.ciphertext
+message MessagePayload {
+  string msg_id = 1;
+  int64 sent_at_unix_ms = 2;
+  oneof content {
+    string text = 3;
+    AttachmentDescriptor attachment = 4;
+    DeliveryReceipt receipt = 5;
+  }
+}
+
+message DeliveryReceipt {
+  string acked_msg_id = 1;
+  int64 delivered_at_unix_ms = 2;
+}
+
+// WebSocket 双向帧封装
+message WsFrame {
+  oneof frame {
+    RelayEnvelope push_envelope = 1;  // 服务端 -> 客户端：实时推送新密文
+    PullSinceRequest pull_since = 2;  // 客户端 -> 服务端：断线补拉
+    PullSinceResponse pull_resp = 3;  // 服务端 -> 客户端：补拉结果
+    ClientAck ack = 4;                // 客户端 -> 服务端：落盘成功后物理销毁
+    RelayAck relay_ack = 5;           // 服务端 -> 客户端：已落临时队列确认
+    PingPong ping = 6;
+    PingPong pong = 7;
+  }
+}
+
+message PullSinceRequest {
+  int64 after_seq = 1;
+  int32 limit = 2;
+}
+
+message PullSinceResponse {
+  repeated RelayEnvelope envelopes = 1;
+  bool has_more = 2;
+}
+
+message ClientAck {
+  int64 inbox_seq = 1;
+  string msg_id = 2;
+}
+
+message RelayAck {
+  string msg_id = 1;
+  int64 inbox_seq = 2;
+  bool duplicate = 3;
+}
+
+message PingPong {
+  int64 ts_unix_ms = 1;
+}

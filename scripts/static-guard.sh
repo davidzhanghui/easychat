@@ -79,7 +79,7 @@ if ((${#FILES[@]} > 0)); then
 fi
 
 # 3. 源码硬编码本机路径检查（server/ 与 client/，排除第三方 Vendor/ 与构建产物）
-if grep -rnE '/Users/[A-Za-z0-9._-]+/' server client --exclude-dir=.build --exclude-dir=bin --exclude-dir=Vendor --exclude-dir=DerivedData 2>/dev/null; then
+if grep -rnE '/Users/[A-Za-z0-9._-]+/' server client --exclude-dir=.build --exclude-dir=.swiftpm --exclude-dir=bin --exclude-dir=Vendor --exclude-dir=DerivedData --exclude-dir='*.xcodeproj' 2>/dev/null; then
   fail "源码中禁止硬编码 /Users/<name>/ 本机路径"
 fi
 

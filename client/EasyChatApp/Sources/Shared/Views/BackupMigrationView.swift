@@ -137,6 +137,8 @@ public struct BackupMigrationView: View {
                 }
                 .padding(20)
             }
+            .scrollDismissesKeyboard(.interactively)
+            .keyboardDismissToolbar()
             .background(EasyChatTheme.background(scheme))
             .navigationTitle("记录导出与迁移")
             .toolbar {
@@ -145,7 +147,9 @@ public struct BackupMigrationView: View {
                 }
             }
         }
+        #if os(macOS)
         .frame(minWidth: 460, minHeight: 540)
+        #endif
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.data]) { result in
             guard case .success(let url) = result else { return }
             Task { await handleImport(url: url) }

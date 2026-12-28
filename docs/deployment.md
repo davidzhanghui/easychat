@@ -26,6 +26,29 @@ ssh "$EASYCHAT_DEPLOY_HOST" '
 
 参考 [server/deploy/Caddyfile.example](../server/deploy/Caddyfile.example) 配置域名反向代理至 `127.0.0.1:8080`（Caddy 自动申请/续期 Let's Encrypt 证书并原生透传 WebSocket Upgrade）。
 
+### 3.1 无域名 IP 自签名 TLS 1.3（替代方案）
+
+若暂未绑定域名，可通过 `EASYCHAT_TLS_CERT_FILE` / `EASYCHAT_TLS_KEY_FILE` 在 Go 服务端直接启用原生 TLS 1.3，并在客户端配置叶子证书 DER 的 SHA-256 指纹（Certificate Pinning）。签发自签名证书时**必须满足 Apple `.app`（iOS / macOS）合规策略**：
+
+- 有效期 **`≤ 398 天`**（建议 `-days 390`，超过会触发 `SecTrust` `-67901` 拒绝连接）；
+- 必须包含 `subjectAltName = IP:<VPS_IP>`、`extendedKeyUsage = serverAuth` 与 `keyUsage = critical,digitalSignature`；
+- 在客户端 `Info.plist` 的 `NSAppTransportSecurity` 中不要与 `NSAllowsArbitraryLoads: true` 同时设置 `NSAllowsLocalNetworking: true`（后者会让前者在 Apple 平台上失效）。
+
+生成示例（在 VPS 执行）：
+
+```bash
+openssl ecparam -name prime256v1 -genkey -noout -out /etc/easychat/tls/server.key
+openssl req -new -x509 -sha256 -days 390 -key /etc/easychat/tls/server.key -out /etc/easychat/tls/server.crt \
+  -subj "/CN=<VPS_IP>" \
+  -addext "basicConstraints=critical,CA:FALSE" \
+  -addext "keyUsage=critical,digitalSignature" \
+  -addext "extendedKeyUsage=serverAuth" \
+  -addext "subjectAltName=IP:<VPS_IP>"
+openssl x509 -in /etc/easychat/tls/server.crt -outform DER | sha256sum | awk '{print $1}'
+```
+
+将最后一行输出的 64 位小写十六进制指纹写入本地被 `.gitignore` 忽略的 `.tls_sha256.txt`，填入客户端即可。
+
 ## 4. `systemd` 托管
 
 ```bash

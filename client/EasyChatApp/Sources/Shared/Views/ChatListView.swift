@@ -6,6 +6,7 @@ public struct ChatListView: View {
     @Environment(\.colorScheme) private var scheme
     @Bindable var store: AppStore
     var onSelectConversation: (ContactRecord) -> Void
+    @FocusState private var isSearchFocused: Bool
 
     public init(store: AppStore, onSelectConversation: @escaping (ContactRecord) -> Void) {
         self.store = store
@@ -63,8 +64,13 @@ public struct ChatListView: View {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(EasyChatTheme.textSecondary(scheme))
                 TextField("搜索本地会话或消息…", text: $store.searchQuery)
+                    .focused($isSearchFocused)
                     .textFieldStyle(.plain)
                     .font(.subheadline)
+                    .onSubmit {
+                        isSearchFocused = false
+                        dismissKeyboard()
+                    }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
@@ -122,6 +128,8 @@ public struct ChatListView: View {
                             let isSelected = (store.selectedConversationID == contact.mailboxID)
                             let last = store.lastMessage(for: contact)
                             Button {
+                                isSearchFocused = false
+                                dismissKeyboard()
                                 onSelectConversation(contact)
                             } label: {
                                 HStack(spacing: 12) {
@@ -155,12 +163,14 @@ public struct ChatListView: View {
                                         }
                                     }
                                 }
+                                .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 10)
                                 .background(
                                     isSelected ? EasyChatTheme.surfaceHigh(scheme) : Color.clear,
                                     in: RoundedRectangle(cornerRadius: 14)
                                 )
+                                .contentShape(RoundedRectangle(cornerRadius: 14))
                             }
                             .buttonStyle(.plain)
                             .padding(.horizontal, 8)
@@ -168,6 +178,7 @@ public struct ChatListView: View {
                     }
                     .padding(.vertical, 4)
                 }
+                .scrollDismissesKeyboard(.interactively)
             }
 
             // 底部状态条
@@ -194,6 +205,14 @@ public struct ChatListView: View {
             .background(EasyChatTheme.surfaceLow(scheme))
         }
         .background(EasyChatTheme.background(scheme))
+        #if os(iOS)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            isSearchFocused = false
+            dismissKeyboard()
+        }
+        #endif
+        .keyboardDismissToolbar()
     }
 
     private func formatTime(_ date: Date) -> String {

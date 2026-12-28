@@ -46,6 +46,16 @@ public actor DoubleRatchetSessionEngine: SignalSessionEngine {
         Array(sessions.values)
     }
 
+    public func hasSession(for peerMailboxID: String) -> Bool {
+        sessions[peerMailboxID] != nil
+    }
+
+    public func restoreSnapshots(_ snapshots: [RatchetSessionSnapshot]) {
+        for snap in snapshots {
+            sessions[snap.peerMailboxID] = snap
+        }
+    }
+
     public func installSession(
         peerMailboxID: String,
         localMailboxID: String,

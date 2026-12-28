@@ -18,6 +18,8 @@ final class PinnedTLSAndStreamTests: XCTestCase {
 
         XCTAssertTrue(PinnedTLSSessionDelegate.matchesPin(certificateDER: fakeCertDER, expectedSHA256Hex: shaHex))
         XCTAssertTrue(PinnedTLSSessionDelegate.matchesPin(certificateDER: fakeCertDER, expectedSHA256Hex: colonFormatted))
+        XCTAssertTrue(PinnedTLSSessionDelegate.matchesPin(certificateDER: fakeCertDER, expectedSHA256Hex: "\n\t \(colonFormatted) \r\n"))
+        XCTAssertEqual(PinnedTLSSessionDelegate.normalizeHex(" AB:CD\t\n EF\u{00A0}12 "), "abcdef12")
         XCTAssertFalse(PinnedTLSSessionDelegate.matchesPin(certificateDER: fakeCertDER, expectedSHA256Hex: String(repeating: "0", count: 64)))
         XCTAssertFalse(PinnedTLSSessionDelegate.matchesPin(certificateDER: fakeCertDER, expectedSHA256Hex: "short"))
     }
@@ -36,4 +38,129 @@ final class PinnedTLSAndStreamTests: XCTestCase {
         // 截断字节流必须报错
         XCTAssertThrowsError(try cipher.decodeStream(encoded.dropLast(5)))
     }
+
+    func testR2RangeDownloadAssemblyAndRetryOnSecureConnectionFailure() async throws {
+        let payload = Data((0..<250).map { UInt8(($0 * 7) % 251) })
+        let lock = NSLock()
+        var rangeAttempts: [String: Int] = [:]
+
+        MockR2URLProtocol.handler = { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path == "/ranged" {
+                let rangeHeader = request.value(forHTTPHeaderField: "Range") ?? ""
+                let attempt: Int = lock.withLock {
+                    let next = (rangeAttempts[rangeHeader] ?? 0) + 1
+                    rangeAttempts[rangeHeader] = next
+                    return next
+                }
+                if rangeHeader == "bytes=100-199", attempt == 1 {
+                    throw URLError(.secureConnectionFailed)
+                }
+                let trimmed = rangeHeader.replacingOccurrences(of: "bytes=", with: "")
+                let bounds = trimmed.split(separator: "-").compactMap { Int($0) }
+                let start = bounds[0]
+                let end = min(bounds[1], payload.count - 1)
+                let slice = payload.subdata(in: start..<(end + 1))
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 206,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Range": "bytes \(start)-\(end)/\(payload.count)"]
+                )!
+                return (resp, slice)
+            }
+            if url.path == "/plain200" {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (resp, payload)
+            }
+            XCTFail("unexpected path: \(url.path)")
+            throw URLError(.badURL)
+        }
+        defer { MockR2URLProtocol.handler = nil }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockR2URLProtocol.self]
+        let mockSession = URLSession(configuration: cfg)
+        let client = URLSessionRelayClient(baseURLString: "https://relay.example.local", session: mockSession)
+
+        let assembled = try await client.downloadEncryptedObject(
+            from: "https://r2.example.local/ranged",
+            rangeChunkSize: 100
+        )
+        XCTAssertEqual(assembled, payload)
+        XCTAssertEqual(rangeAttempts["bytes=100-199"], 2)
+
+        let plain = try await client.downloadEncryptedObject(
+            from: "https://r2.example.local/plain200",
+            rangeChunkSize: 100
+        )
+        XCTAssertEqual(plain, payload)
+    }
+
+    func testR2UploadPartRetriesOnNetworkConnectionLost() async throws {
+        let lock = NSLock()
+        var uploadAttempts = 0
+
+        MockR2URLProtocol.handler = { request in
+            let url = try XCTUnwrap(request.url)
+            let attempt = lock.withLock {
+                uploadAttempts += 1
+                return uploadAttempts
+            }
+            if attempt == 1 {
+                throw URLError(.networkConnectionLost)
+            }
+            let resp = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["ETag": "\"abc123etag\""]
+            )!
+            return (resp, Data())
+        }
+        defer { MockR2URLProtocol.handler = nil }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockR2URLProtocol.self]
+        let mockSession = URLSession(configuration: cfg)
+        let client = URLSessionRelayClient(baseURLString: "https://relay.example.local", session: mockSession)
+
+        let result = try await client.uploadEncryptedPart(
+            urlString: "https://r2.example.local/upload-part-1",
+            data: Data("encrypted-part".utf8),
+            partNumber: 1
+        )
+        XCTAssertEqual(result.part_number, 1)
+        XCTAssertEqual(result.etag, "abc123etag")
+        XCTAssertEqual(uploadAttempts, 2)
+    }
+}
+
+private final class MockR2URLProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
 }

@@ -61,6 +61,7 @@ public enum CipherMessageType: Int, Sendable, Codable, Equatable {
     case unspecified = 0
     case preKeySignal = 1
     case signal = 2
+    case pairHandshake = 3
 }
 
 public struct LocalIdentity: Sendable, Codable, Equatable {

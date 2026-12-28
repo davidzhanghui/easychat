@@ -2,12 +2,28 @@ import EasyChatCrypto
 import EasyChatDomain
 import Foundation
 
-public enum RelayClientError: Error, Sendable, Equatable {
+public enum RelayClientError: Error, LocalizedError, Sendable, Equatable {
     case invalidURL
     case httpStatus(Int, String)
     case missingAuthToken
     case decodingFailed
     case mediaPartUploadFailed(Int)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidURL:
+            return "中转服务地址无效"
+        case .httpStatus(let code, let msg):
+            let trimmed = msg.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "中转服务返回 HTTP \(code)" : "HTTP \(code)：\(trimmed)"
+        case .missingAuthToken:
+            return "本机身份未就绪，无法鉴权"
+        case .decodingFailed:
+            return "响应数据解析失败"
+        case .mediaPartUploadFailed(let part):
+            return "第 \(part) 片上传失败"
+        }
+    }
 }
 
 public struct PairCreateResponse: Sendable, Codable, Equatable {
@@ -53,18 +69,35 @@ public struct MediaCompletedPart: Sendable, Codable, Equatable {
 public actor URLSessionRelayClient: RelayTransportClient {
     private let r2Session: URLSession
     private var relaySession: URLSession
+    private var pinnedDelegate: PinnedTLSSessionDelegate?
     private var baseURLString: String
     private var pinnedCertSHA256: String?
     private var identity: LocalIdentitySecrets?
     private var bearerToken: String?
     private var tokenExpiresAt: Date?
     private var wsTask: URLSessionWebSocketTask?
+    private var wsGeneration: UInt64 = 0
 
-    public init(baseURLString: String, session: URLSession = .shared, pinnedCertSHA256: String? = nil) {
+    public init(baseURLString: String, session: URLSession? = nil, pinnedCertSHA256: String? = nil) {
         self.baseURLString = baseURLString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        self.r2Session = session
-        self.pinnedCertSHA256 = Self.cleanPin(pinnedCertSHA256)
-        self.relaySession = Self.makeRelaySession(base: session, pin: self.pinnedCertSHA256)
+        let effectiveR2Session = session ?? Self.makeDefaultR2Session()
+        self.r2Session = effectiveR2Session
+        let cleaned = Self.cleanPin(pinnedCertSHA256)
+        self.pinnedCertSHA256 = cleaned
+        let built = Self.makeRelaySession(base: effectiveR2Session, pin: cleaned)
+        self.relaySession = built.session
+        self.pinnedDelegate = built.delegate
+    }
+
+    private static func makeDefaultR2Session() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 600
+        cfg.waitsForConnectivity = true
+        cfg.httpMaximumConnectionsPerHost = 4
+        return URLSession(configuration: cfg)
     }
 
     public func configure(baseURLString: String, identity: LocalIdentitySecrets?, pinnedCertSHA256: String? = nil) {
@@ -72,7 +105,11 @@ public actor URLSessionRelayClient: RelayTransportClient {
         let cleanedPin = Self.cleanPin(pinnedCertSHA256)
         if cleanedPin != self.pinnedCertSHA256 {
             self.pinnedCertSHA256 = cleanedPin
-            self.relaySession = Self.makeRelaySession(base: r2Session, pin: cleanedPin)
+            let built = Self.makeRelaySession(base: r2Session, pin: cleanedPin)
+            self.relaySession = built.session
+            self.pinnedDelegate = built.delegate
+        } else {
+            self.pinnedDelegate?.clearRejectionReason()
         }
         self.identity = identity
         self.bearerToken = nil
@@ -85,25 +122,35 @@ public actor URLSessionRelayClient: RelayTransportClient {
         return norm.isEmpty ? nil : norm
     }
 
-    private static func makeRelaySession(base: URLSession, pin: String?) -> URLSession {
+    private static func makeRelaySession(base: URLSession, pin: String?) -> (session: URLSession, delegate: PinnedTLSSessionDelegate?) {
         guard let pin, !pin.isEmpty else {
-            return base
+            return (base, nil)
         }
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 20
-        return URLSession(configuration: cfg, delegate: PinnedTLSSessionDelegate(pinnedCertSHA256: pin), delegateQueue: nil)
+        let delegate = PinnedTLSSessionDelegate(pinnedCertSHA256: pin)
+        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        return (session, delegate)
     }
 
     public func checkHealth() async -> RelayNodeStatus {
         guard let url = URL(string: baseURLString + "/healthz") else {
-            return RelayNodeStatus(serverURL: baseURLString, isReachable: false)
+            return RelayNodeStatus(serverURL: baseURLString, isReachable: false, lastError: "中转地址格式无效")
         }
+        pinnedDelegate?.clearRejectionReason()
         let start = Date()
         do {
             let (data, resp) = try await relaySession.data(from: url)
             let latency = Int((Date().timeIntervalSince(start) * 1000).rounded())
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-                return RelayNodeStatus(serverURL: baseURLString, isReachable: false, latencyMs: latency, lastCheckedAt: Date())
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                return RelayNodeStatus(
+                    serverURL: baseURLString,
+                    isReachable: false,
+                    latencyMs: latency,
+                    lastCheckedAt: Date(),
+                    lastError: "服务端返回 HTTP \(code)"
+                )
             }
             struct HealthPayload: Decodable {
                 let pending_envelopes: Int64
@@ -118,10 +165,25 @@ public actor URLSessionRelayClient: RelayTransportClient {
                 pendingEnvelopes: decoded?.pending_envelopes ?? 0,
                 maxTTLSeconds: decoded?.max_ttl_seconds ?? Int64(EasyChatLimits.maxServerTTLSeconds),
                 r2Bucket: decoded?.r2_bucket ?? EasyChatLimits.r2BucketName,
-                lastCheckedAt: Date()
+                lastCheckedAt: Date(),
+                lastError: nil
             )
         } catch {
-            return RelayNodeStatus(serverURL: baseURLString, isReachable: false, lastCheckedAt: Date())
+            let nsErr = error as NSError
+            let reason: String
+            if let rejection = pinnedDelegate?.lastRejectionReason, !rejection.isEmpty {
+                reason = rejection
+            } else if baseURLString.lowercased().hasPrefix("https://") && pinnedCertSHA256 == nil {
+                reason = "自签名 HTTPS 节点请填写 64 位 SHA-256 指纹（\(error.localizedDescription)）"
+            } else {
+                reason = "\(error.localizedDescription)（\(nsErr.domain) \(nsErr.code)）"
+            }
+            return RelayNodeStatus(
+                serverURL: baseURLString,
+                isReachable: false,
+                lastCheckedAt: Date(),
+                lastError: reason
+            )
         }
     }
 
@@ -302,19 +364,102 @@ public actor URLSessionRelayClient: RelayTransportClient {
         )
     }
 
+    private func makeR2Request(url: URL, method: String, timeout: TimeInterval = 120) -> URLRequest {
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = timeout
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        if #available(iOS 15.0, macOS 12.0, *) {
+            req.assumesHTTP3Capable = false
+        }
+        return req
+    }
+
+    private static func isRetryableTransportError(_ error: Error) -> Bool {
+        guard let urlErr = error as? URLError else { return false }
+        switch urlErr.code {
+        case .secureConnectionFailed,
+             .networkConnectionLost,
+             .timedOut,
+             .cannotConnectToHost,
+             .cannotFindHost,
+             .dnsLookupFailed,
+             .notConnectedToInternet,
+             .dataNotAllowed,
+             .callIsActive,
+             .internationalRoamingOff,
+             .badServerResponse:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isRetryableHTTPStatus(_ code: Int) -> Bool {
+        code == 408 || code == 429 || (500...599).contains(code)
+    }
+
+    private func performR2DataWithRetry(_ request: URLRequest, maxAttempts: Int = 3) async throws -> (Data, HTTPURLResponse) {
+        let attempts = max(1, maxAttempts)
+        var lastError: Error?
+        for attempt in 1...attempts {
+            do {
+                let (data, resp) = try await r2Session.data(for: request)
+                guard let http = resp as? HTTPURLResponse else {
+                    throw RelayClientError.httpStatus(0, "invalid R2 response")
+                }
+                if Self.isRetryableHTTPStatus(http.statusCode), attempt < attempts {
+                    let delaySeconds = UInt64(1 << (attempt - 1))
+                    try? await Task.sleep(nanoseconds: delaySeconds * 1_000_000_000)
+                    continue
+                }
+                return (data, http)
+            } catch {
+                lastError = error
+                if Self.isRetryableTransportError(error), attempt < attempts {
+                    let delaySeconds = UInt64(1 << (attempt - 1))
+                    try? await Task.sleep(nanoseconds: delaySeconds * 1_000_000_000)
+                    continue
+                }
+                throw error
+            }
+        }
+        throw lastError ?? RelayClientError.httpStatus(0, "R2 request failed")
+    }
+
+    private static func parseContentRange(_ headerValue: String?) -> (start: Int, end: Int, total: Int)? {
+        guard let raw = headerValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        let lower = raw.lowercased()
+        guard lower.hasPrefix("bytes ") else { return nil }
+        let spec = raw.dropFirst(6).trimmingCharacters(in: .whitespaces)
+        let slashParts = spec.split(separator: "/", maxSplits: 1)
+        guard slashParts.count == 2, let total = Int(slashParts[1]), total >= 0 else {
+            return nil
+        }
+        let bounds = slashParts[0].split(separator: "-", maxSplits: 1)
+        guard bounds.count == 2,
+              let start = Int(bounds[0]),
+              let end = Int(bounds[1]),
+              start >= 0,
+              end >= start else {
+            return nil
+        }
+        return (start, end, total)
+    }
+
     public func uploadEncryptedPart(urlString: String, data: Data, partNumber: Int) async throws -> MediaCompletedPart {
         guard let url = URL(string: urlString) else {
             throw RelayClientError.invalidURL
         }
-        var req = URLRequest(url: url)
-        req.httpMethod = "PUT"
-        req.timeoutInterval = 120
+        var req = makeR2Request(url: url, method: "PUT", timeout: 120)
         req.httpBody = data
         // 使用系统公网 CA 信任链直传 Cloudflare R2，不套用 VPS 自签名 Pin
-        let (_, resp) = try await r2Session.data(for: req)
-        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            throw RelayClientError.httpStatus(code, "R2 part \(partNumber) upload failed")
+        let (_, http) = try await performR2DataWithRetry(req)
+        guard (200..<300).contains(http.statusCode) else {
+            throw RelayClientError.httpStatus(http.statusCode, "R2 part \(partNumber) upload failed")
         }
         let rawETag = http.value(forHTTPHeaderField: "ETag") ?? ""
         let etag = rawETag.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
@@ -331,17 +476,67 @@ public actor URLSessionRelayClient: RelayTransportClient {
         return resp.download_url
     }
 
-    public func downloadEncryptedObject(from urlString: String) async throws -> Data {
+    public func downloadEncryptedObject(
+        from urlString: String,
+        rangeChunkSize: Int = 8 * 1024 * 1024
+    ) async throws -> Data {
         guard let url = URL(string: urlString) else {
             throw RelayClientError.invalidURL
         }
-        // 使用系统公网 CA 信任链从 Cloudflare R2 直下密文
-        let (data, resp) = try await r2Session.data(from: url)
-        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            throw RelayClientError.httpStatus(code, "R2 download failed")
+        let chunkSize = max(1, rangeChunkSize)
+
+        // 使用系统公网 CA 信任链从 Cloudflare R2 按 Range 分段直下密文（每段独立重试）
+        var firstReq = makeR2Request(url: url, method: "GET", timeout: 120)
+        firstReq.setValue("bytes=0-\(chunkSize - 1)", forHTTPHeaderField: "Range")
+        let (firstData, firstHTTP) = try await performR2DataWithRetry(firstReq)
+
+        if firstHTTP.statusCode == 200 {
+            return firstData
         }
-        return data
+        if firstHTTP.statusCode == 416 {
+            let fullReq = makeR2Request(url: url, method: "GET", timeout: 120)
+            let (fullData, fullHTTP) = try await performR2DataWithRetry(fullReq)
+            guard (200..<300).contains(fullHTTP.statusCode) else {
+                throw RelayClientError.httpStatus(fullHTTP.statusCode, "R2 download failed")
+            }
+            return fullData
+        }
+        guard firstHTTP.statusCode == 206 else {
+            throw RelayClientError.httpStatus(firstHTTP.statusCode, "R2 download failed")
+        }
+
+        guard let range = Self.parseContentRange(firstHTTP.value(forHTTPHeaderField: "Content-Range")) else {
+            return firstData
+        }
+        if range.end + 1 >= range.total {
+            return firstData
+        }
+
+        var combined = Data(capacity: range.total)
+        combined.append(firstData)
+        var offset = range.start + firstData.count
+
+        while offset < range.total {
+            let nextEnd = min(offset + chunkSize - 1, range.total - 1)
+            var partReq = makeR2Request(url: url, method: "GET", timeout: 120)
+            partReq.setValue("bytes=\(offset)-\(nextEnd)", forHTTPHeaderField: "Range")
+            let (partData, partHTTP) = try await performR2DataWithRetry(partReq)
+            guard partHTTP.statusCode == 206 || partHTTP.statusCode == 200 else {
+                throw RelayClientError.httpStatus(partHTTP.statusCode, "R2 range download failed at offset \(offset)")
+            }
+            if partHTTP.statusCode == 200 {
+                return partData
+            }
+            guard !partData.isEmpty else {
+                throw RelayClientError.httpStatus(206, "R2 range download returned empty body at offset \(offset)")
+            }
+            combined.append(partData)
+            offset += partData.count
+        }
+        guard combined.count == range.total else {
+            throw RelayClientError.httpStatus(206, "R2 download length mismatch (\(combined.count)/\(range.total))")
+        }
+        return combined
     }
 
     public func completeMediaUpload(blobID: String, uploadID: String, parts: [MediaCompletedPart]) async throws -> String {
@@ -361,8 +556,12 @@ public actor URLSessionRelayClient: RelayTransportClient {
 
     // MARK: - WebSocket 实时推送
 
-    public func connectWebSocket(onEnvelope: @Sendable @escaping (RelayEnvelope) async -> Void) async throws {
+    public func connectWebSocket(
+        onEnvelope: @Sendable @escaping (RelayEnvelope) async -> Void,
+        onDisconnect: (@Sendable () async -> Void)? = nil
+    ) async throws {
         disconnectWebSocket()
+        let generation = wsGeneration
         let token = try await ensureAuthenticated()
         let wsBase = baseURLString
             .replacingOccurrences(of: "https://", with: "wss://")
@@ -375,16 +574,27 @@ public actor URLSessionRelayClient: RelayTransportClient {
         task.resume()
 
         Task {
-            await self.listenLoop(task: task, onEnvelope: onEnvelope)
+            await self.listenLoop(
+                task: task,
+                generation: generation,
+                onEnvelope: onEnvelope,
+                onDisconnect: onDisconnect
+            )
         }
     }
 
     public func disconnectWebSocket() {
+        wsGeneration &+= 1
         wsTask?.cancel(with: .goingAway, reason: nil)
         wsTask = nil
     }
 
-    private func listenLoop(task: URLSessionWebSocketTask, onEnvelope: @Sendable @escaping (RelayEnvelope) async -> Void) async {
+    private func listenLoop(
+        task: URLSessionWebSocketTask,
+        generation: UInt64,
+        onEnvelope: @Sendable @escaping (RelayEnvelope) async -> Void,
+        onDisconnect: (@Sendable () async -> Void)?
+    ) async {
         struct PushFrame: Decodable {
             struct WireEnvelope: Decodable {
                 let inbox_seq: Int64
@@ -432,6 +642,10 @@ public actor URLSessionRelayClient: RelayTransportClient {
             } catch {
                 break
             }
+        }
+
+        if !Task.isCancelled && generation == self.wsGeneration {
+            await onDisconnect?()
         }
     }
 

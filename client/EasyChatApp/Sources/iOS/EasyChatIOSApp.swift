@@ -3,6 +3,7 @@ import SwiftUI
 
 @main
 struct EasyChatIOSApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @State private var store = AppStore()
 
     var body: some Scene {
@@ -12,6 +13,11 @@ struct EasyChatIOSApp: App {
                 .task {
                     await store.bootstrap()
                 }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active, store.isReady, store.identitySecrets != nil {
+                Task { await store.ensureRelayConnected() }
+            }
         }
     }
 }

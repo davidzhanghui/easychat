@@ -64,6 +64,9 @@ public final class VoiceRecorder: NSObject {
         let dur = max(1, recordingDuration)
         try? FileManager.default.removeItem(at: url)
         recordingURL = nil
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        #endif
         return (data, dur)
     }
 

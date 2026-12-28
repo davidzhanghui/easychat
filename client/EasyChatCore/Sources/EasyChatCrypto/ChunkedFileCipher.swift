@@ -141,6 +141,35 @@ public struct ChunkedFileCipher: Sendable {
         return chunks
     }
 
+    /// 将 `encodeStream(_:)` 生成的字节流按 R2 Multipart 分片数无损切分。
+    /// - `partCount <= 1` 时直接返回整段字节流；
+    /// - `partCount > 1` 时前 `partCount - 1` 片各取 `chunkSize`（满足 S3/R2 非末片 >= 5 MiB），
+    ///   最后一片吸收剩余全部字节（含每片 33 字节 header/nonce/GCM tag 开销），避免末尾截断。
+    public func sliceEncodedStream(_ streamData: Data, partCount: Int) -> [Data] {
+        guard partCount > 1 else {
+            return [streamData]
+        }
+        var slices: [Data] = []
+        slices.reserveCapacity(partCount)
+        let total = streamData.count
+        for i in 0..<partCount {
+            let startOffset = i * chunkSize
+            guard startOffset < total else {
+                break
+            }
+            let endOffset: Int
+            if i == partCount - 1 {
+                endOffset = total
+            } else {
+                endOffset = min((i + 1) * chunkSize, total)
+            }
+            let start = streamData.index(streamData.startIndex, offsetBy: startOffset)
+            let end = streamData.index(streamData.startIndex, offsetBy: endOffset)
+            slices.append(Data(streamData[start..<end]))
+        }
+        return slices
+    }
+
     private func sealChunk(_ data: Data, key: SymmetricKey, blobID: String, index: Int, isFinal: Bool) throws -> EncryptedChunk {
         let nonce = try deriveNonce(key: key, blobID: blobID, index: index)
         let aad = makeAAD(blobID: blobID, index: index, isFinal: isFinal)

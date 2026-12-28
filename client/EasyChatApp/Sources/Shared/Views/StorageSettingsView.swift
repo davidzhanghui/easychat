@@ -13,6 +13,7 @@ public struct StorageSettingsView: View {
     @State private var showConfirmDelete = false
     @State private var urlDraft: String = ""
     @State private var pinDraft: String = ""
+    @State private var isChecking = false
 
     public init(store: AppStore, embedded: Bool = false) {
         self.store = store
@@ -33,7 +34,9 @@ public struct StorageSettingsView: View {
                             }
                         }
                 }
+                #if os(macOS)
                 .frame(minWidth: 500, minHeight: 560)
+                #endif
             }
         }
         .onAppear {
@@ -109,21 +112,51 @@ public struct StorageSettingsView: View {
                             .font(.caption.monospaced())
                             .padding(8)
                             .background(EasyChatTheme.surfaceLow(scheme), in: RoundedRectangle(cornerRadius: 8))
-                        Button("检测") {
-                            Task { await store.updateServerURL(urlDraft, pinnedCertSHA256: pinDraft) }
+                        Button {
+                            guard !isChecking else { return }
+                            isChecking = true
+                            Task {
+                                await store.updateServerURL(urlDraft, pinnedCertSHA256: pinDraft)
+                                isChecking = false
+                            }
+                        } label: {
+                            Group {
+                                if isChecking {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .tint(.white)
+                                } else {
+                                    Text("检测")
+                                        .font(.caption.weight(.semibold))
+                                }
+                            }
+                            .frame(minWidth: 36)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .foregroundStyle(.white)
+                            .background(EasyChatTheme.primaryContainer(scheme), in: Capsule())
                         }
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .foregroundStyle(.white)
-                        .background(EasyChatTheme.primaryContainer(scheme), in: Capsule())
                         .buttonStyle(.plain)
+                        .disabled(isChecking)
                     }
                     TextField("TLS 证书固定 SHA-256 指纹（无域名自签名 HTTPS/WSS 必填）", text: $pinDraft)
                         .textFieldStyle(.plain)
                         .font(.caption2.monospaced())
                         .padding(8)
                         .background(EasyChatTheme.surfaceLow(scheme), in: RoundedRectangle(cornerRadius: 8))
+                    let cleanedPin = pinDraft.lowercased().filter { !$0.isWhitespace && $0 != ":" }
+                    let isPinValid = cleanedPin.count == 64 && cleanedPin.allSatisfy { $0.isHexDigit }
+                    if !cleanedPin.isEmpty {
+                        Text("指纹长度：\(cleanedPin.count) / 64 位\(isPinValid ? "" : "（需为 64 位十六进制）")")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(isPinValid ? EasyChatTheme.sage(scheme) : EasyChatTheme.danger(scheme))
+                    }
+                    if !store.nodeStatus.isReachable, let err = store.nodeStatus.lastError, !err.isEmpty {
+                        Text(err)
+                            .font(.caption2)
+                            .foregroundStyle(EasyChatTheme.danger(scheme))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     Text("Cloudflare R2 桶：\(store.nodeStatus.r2Bucket) · 切片 10 MB · 视频 ≤ 200 MB / 非视频 ≤ 50 MB · 最长暂存 48h")
                         .font(.caption2)
                         .foregroundStyle(EasyChatTheme.textSecondary(scheme))
@@ -214,6 +247,8 @@ public struct StorageSettingsView: View {
             }
             .padding(16)
         }
+        .scrollDismissesKeyboard(.interactively)
+        .keyboardDismissToolbar()
         .background(EasyChatTheme.background(scheme))
     }
 }

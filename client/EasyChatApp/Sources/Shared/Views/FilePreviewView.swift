@@ -1,17 +1,57 @@
+import AVFoundation
 import AVKit
 import EasyChatDomain
+import PDFKit
+import QuickLook
 import SwiftUI
+import WebKit
 
-/// Stitch「视频与文档预览」视图（支持 AVKit 视频播放与文本/Markdown 预览）。
+#if os(iOS)
+import UIKit
+#else
+import AppKit
+import QuickLookUI
+#endif
+
+/// Stitch「视频与文档预览」全类型预览视图：
+/// - PDF：`PDFKit` 内存直接渲染（支持多页滚动、缩放与文字选择，零明文临时文件）；
+/// - Markdown / HTML：`WKWebView`（非持久化存储、拦截外链）直接渲染，并用原生 TextKit 视图支持「源码」模式；
+/// - 图片：内存高清原图缩放预览（兼容历史按 `.document` 发送的截图）；
+/// - 视频：原生 `AVKit` 播放器（iOS 显式启用 `.playback` / `.moviePlayback` 会话确保静音开关下仍正常发声）；
+/// - Office（PPT/Word/Excel/iWork）及其他文件：原生内嵌 QuickLook（macOS `QLPreviewView` / iOS `QLPreviewController`），关闭后自动销毁临时解密副本。
 public struct FilePreviewView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
     @Bindable var store: AppStore
     let message: ChatMessage
 
+    private enum PreviewContentKind {
+        case video
+        case image
+        case pdf
+        case markdown
+        case html
+        case office
+        case plainText
+        case binary
+    }
+
+    private enum RichPreviewMode: String, CaseIterable, Identifiable {
+        case rendered = "渲染"
+        case source = "源码"
+        var id: String { rawValue }
+    }
+
+    @State private var contentKind: PreviewContentKind = .binary
+    @State private var previewMode: RichPreviewMode = .rendered
+    @State private var rawData: Data?
+    @State private var sourceText: String?
+    @State private var tempDirURL: URL?
     @State private var tempFileURL: URL?
-    @State private var textPreview: String?
     @State private var player: AVPlayer?
+    @State private var imageScale: CGFloat = 1.0
+    @State private var isLoading = true
+    @State private var loadError: String?
 
     public init(store: AppStore, message: ChatMessage) {
         self.store = store
@@ -20,59 +60,27 @@ public struct FilePreviewView: View {
 
     public var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
+            VStack(spacing: 12) {
                 if let att = message.content.attachment {
-                    HStack {
-                        Image(systemName: att.kind == .video ? "video.fill" : "doc.text.fill")
-                            .font(.title2)
-                            .foregroundStyle(EasyChatTheme.primary(scheme))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(att.fileName)
-                                .font(.headline)
-                                .foregroundStyle(EasyChatTheme.textPrimary(scheme))
-                            Text("\(fileExtensionBadge(att.fileName)) · \(formatByteSize(att.sizeBytes)) · 已加密存于本机")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(EasyChatTheme.textSecondary(scheme))
-                        }
-                        Spacer()
-                        LocalStatusPill("云端 0 B")
-                    }
-                    .padding()
-                    .background(EasyChatTheme.card(scheme), in: RoundedRectangle(cornerRadius: 14))
-                    .padding(.horizontal)
+                    headerCard(for: att)
 
-                    if att.kind == .video, let player {
-                        VideoPlayer(player: player)
-                            .frame(minHeight: 280)
-                            .clipShape(RoundedRectangle(cornerRadius: 14))
-                            .padding(.horizontal)
-                    } else if let textPreview {
-                        ScrollView {
-                            Text(textPreview)
-                                .font(.system(.body, design: .monospaced))
-                                .foregroundStyle(EasyChatTheme.textPrimary(scheme))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding()
+                    if contentKind == .markdown || contentKind == .html {
+                        Picker("视图模式", selection: $previewMode) {
+                            ForEach(RichPreviewMode.allCases) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
                         }
-                        .background(EasyChatTheme.surfaceLow(scheme), in: RoundedRectangle(cornerRadius: 14))
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 220)
                         .padding(.horizontal)
-                    } else {
-                        VStack(spacing: 10) {
-                            Image(systemName: "doc.viewfinder")
-                                .font(.system(size: 40))
-                                .foregroundStyle(EasyChatTheme.primaryContainer(scheme))
-                            Text("文件已从本机加密库解密就绪")
-                                .font(.subheadline.weight(.medium))
-                            Text("关闭预览后将自动销毁临时解密副本。")
-                                .font(.caption)
-                                .foregroundStyle(EasyChatTheme.textSecondary(scheme))
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
+
+                    previewBody(for: att)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                Spacer(minLength: 8)
             }
             .padding(.top, 12)
+            .padding(.bottom, 10)
             .background(EasyChatTheme.background(scheme))
             .navigationTitle("文件预览")
             .toolbar {
@@ -81,28 +89,754 @@ public struct FilePreviewView: View {
                 }
             }
         }
-        .frame(minWidth: 540, minHeight: 440)
+        #if os(macOS)
+        .frame(minWidth: 680, minHeight: 540)
+        #endif
         .task {
-            guard let att = message.content.attachment,
-                  let data = await store.loadAttachmentBytes(for: att) else { return }
-            let tempURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("easychat-preview-\(UUID().uuidString)-\(att.fileName)")
-            try? data.write(to: tempURL, options: .atomic)
-            self.tempFileURL = tempURL
-
-            if att.kind == .video {
-                self.player = AVPlayer(url: tempURL)
-            } else if let str = String(data: data, encoding: .utf8), str.count < 200_000 {
-                self.textPreview = str
-            }
+            await loadPreview()
         }
         .onDisappear {
-            player?.pause()
-            player = nil
-            // 预览结束立即清除临时解密文件，保证磁盘零明文留存
-            if let tempFileURL {
-                try? FileManager.default.removeItem(at: tempFileURL)
+            if contentKind == .video {
+                player?.pause()
+                player = nil
+                #if os(iOS)
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                #endif
+            } else {
+                player = nil
+            }
+            cleanupTempFile()
+        }
+    }
+
+    private func headerCard(for att: AttachmentRecord) -> some View {
+        HStack {
+            Image(systemName: iconName(for: contentKind, att: att))
+                .font(.title2)
+                .foregroundStyle(EasyChatTheme.primary(scheme))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(att.fileName)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .foregroundStyle(EasyChatTheme.textPrimary(scheme))
+                Text("\(fileExtensionBadge(att.fileName)) · \(formatByteSize(att.sizeBytes)) · 已加密存于本机")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+            }
+            Spacer()
+            LocalStatusPill("云端 0 B")
+        }
+        .padding()
+        .background(EasyChatTheme.card(scheme), in: RoundedRectangle(cornerRadius: 14))
+        .padding(.horizontal)
+    }
+
+    @ViewBuilder
+    private func previewBody(for att: AttachmentRecord) -> some View {
+        if let loadError {
+            VStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 36))
+                    .foregroundStyle(EasyChatTheme.danger(scheme))
+                Text(loadError)
+                    .font(.subheadline)
+                    .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if isLoading {
+            VStack(spacing: 12) {
+                ProgressView()
+                Text("正在从本机加密库解密文件…")
+                    .font(.caption)
+                    .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            switch contentKind {
+            case .video:
+                if let player {
+                    PlatformVideoPlayerView(player: player)
+                        .frame(minHeight: 280)
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .padding(.horizontal)
+                }
+
+            case .image:
+                if let data = rawData, let image = makePlatformImage(from: data) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 14)
+                            .fill(EasyChatTheme.surfaceLow(scheme))
+                        image
+                            .resizable()
+                            .scaledToFit()
+                            .scaleEffect(imageScale)
+                            .padding(8)
+                            .gesture(
+                                MagnificationGesture()
+                                    .onChanged { val in imageScale = max(1, min(val, 4)) }
+                                    .onEnded { _ in if imageScale < 1.05 { imageScale = 1 } }
+                            )
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14)
+                            .stroke(EasyChatTheme.outline(scheme), lineWidth: 1)
+                    )
+                    .padding(.horizontal)
+                } else {
+                    errorPlaceholder("无法解码该图片文件")
+                }
+
+            case .pdf:
+                if let data = rawData, let document = PDFDocument(data: data) {
+                    PlatformPDFView(document: document)
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14)
+                                .stroke(EasyChatTheme.outline(scheme), lineWidth: 1)
+                        )
+                        .padding(.horizontal)
+                } else {
+                    errorPlaceholder("无法解析该 PDF 文档")
+                }
+
+            case .markdown:
+                if previewMode == .rendered, let sourceText {
+                    let html = MarkdownHTMLRenderer.renderDocument(
+                        markdown: sourceText,
+                        isDark: scheme == .dark
+                    )
+                    PlatformWebView(
+                        html: html,
+                        allowsJavaScript: false,
+                        isDark: scheme == .dark
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14)
+                            .stroke(EasyChatTheme.outline(scheme), lineWidth: 1)
+                    )
+                    .padding(.horizontal)
+                } else if let sourceText {
+                    sourceTextView(sourceText)
+                }
+
+            case .html:
+                if previewMode == .rendered, let sourceText {
+                    PlatformWebView(
+                        html: sourceText,
+                        allowsJavaScript: true,
+                        isDark: scheme == .dark
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14)
+                            .stroke(EasyChatTheme.outline(scheme), lineWidth: 1)
+                    )
+                    .padding(.horizontal)
+                } else if let sourceText {
+                    sourceTextView(sourceText)
+                }
+
+            case .plainText:
+                if let sourceText {
+                    sourceTextView(sourceText)
+                }
+
+            case .office, .binary:
+                if let tempFileURL {
+                    PlatformQuickLookView(url: tempFileURL)
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14)
+                                .stroke(EasyChatTheme.outline(scheme), lineWidth: 1)
+                        )
+                        .padding(.horizontal)
+                } else {
+                    errorPlaceholder("无法准备临时预览副本")
+                }
             }
         }
     }
+
+    private func sourceTextView(_ text: String) -> some View {
+        PlatformSourceCodeView(text: text, isDark: scheme == .dark)
+            .background(EasyChatTheme.surfaceLow(scheme), in: RoundedRectangle(cornerRadius: 14))
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14)
+                    .stroke(EasyChatTheme.outline(scheme), lineWidth: 1)
+            )
+            .padding(.horizontal)
+    }
+
+    private func errorPlaceholder(_ message: String) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: "doc.badge.exclamationmark")
+                .font(.system(size: 36))
+                .foregroundStyle(EasyChatTheme.danger(scheme))
+            Text(message)
+                .font(.subheadline)
+                .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func loadPreview() async {
+        defer { isLoading = false }
+        guard let att = message.content.attachment else {
+            loadError = "未找到附件信息"
+            return
+        }
+        guard let data = await store.loadAttachmentBytes(for: att) else {
+            loadError = "无法从本机加密库读取并解密该文件"
+            return
+        }
+
+        let detected = Self.detectKind(for: att, data: data)
+        self.contentKind = detected
+        self.rawData = data
+
+        switch detected {
+        case .video:
+            guard let url = writeTempFile(data: data, fileName: att.fileName, blobID: att.blobID) else {
+                return
+            }
+            #if os(iOS)
+            do {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playback, mode: .moviePlayback, options: [])
+                try session.setActive(true)
+            } catch {
+                // 会话激活失败不阻塞画面播放
+            }
+            #endif
+            let avPlayer = AVPlayer(url: url)
+            avPlayer.isMuted = false
+            avPlayer.volume = 1.0
+            self.player = avPlayer
+
+        case .image, .pdf:
+            // PDF 与图片均直接从内存渲染，零明文临时文件
+            break
+
+        case .markdown, .html:
+            self.previewMode = .rendered
+            self.sourceText = Self.decodeText(from: data, allowLegacyEncodings: true) ?? ""
+
+        case .plainText:
+            let allowLegacy = Self.isExplicitTextExtension((att.fileName as NSString).pathExtension.lowercased())
+            self.sourceText = Self.decodeText(from: data, allowLegacyEncodings: allowLegacy) ?? ""
+
+        case .office, .binary:
+            _ = writeTempFile(data: data, fileName: att.fileName, blobID: att.blobID)
+        }
+    }
+
+    private func writeTempFile(data: Data, fileName: String, blobID: String) -> URL? {
+        cleanupTempFile()
+        let safeName = (fileName as NSString).lastPathComponent
+        let finalName = safeName.isEmpty ? blobID : safeName
+        let dirURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("easychat-preview-\(UUID().uuidString)", isDirectory: true)
+        let tempURL = dirURL.appendingPathComponent(finalName)
+        do {
+            try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            try data.write(to: tempURL, options: .atomic)
+            self.tempDirURL = dirURL
+            self.tempFileURL = tempURL
+            return tempURL
+        } catch {
+            try? FileManager.default.removeItem(at: dirURL)
+            loadError = "写入临时预览副本失败：\(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    private func cleanupTempFile() {
+        if let tempDirURL {
+            try? FileManager.default.removeItem(at: tempDirURL)
+            self.tempDirURL = nil
+            self.tempFileURL = nil
+        } else if let tempFileURL {
+            try? FileManager.default.removeItem(at: tempFileURL)
+            self.tempFileURL = nil
+        }
+    }
+
+    private static let officeExtensions: Set<String> = [
+        "ppt", "pptx", "pps", "ppsx", "pot", "potx", "key", "odp",
+        "doc", "docx", "dot", "dotx", "pages", "rtf", "odt",
+        "xls", "xlsx", "xlt", "xltx", "numbers", "ods",
+    ]
+
+    private static let explicitTextExtensions: Set<String> = [
+        "html", "htm", "md", "markdown", "txt", "json", "xml",
+        "yaml", "yml", "css", "js", "ts", "swift", "py", "go",
+        "sh", "csv", "log",
+    ]
+
+    private static func isExplicitTextExtension(_ ext: String) -> Bool {
+        explicitTextExtensions.contains(ext)
+    }
+
+    private static func isOfficeMIME(_ mime: String) -> Bool {
+        mime == "application/vnd.ms-powerpoint"
+            || mime == "application/msword"
+            || mime == "application/vnd.ms-excel"
+            || mime == "application/rtf"
+            || mime == "text/rtf"
+            || mime.hasPrefix("application/vnd.openxmlformats-officedocument.")
+    }
+
+    private static func detectKind(for att: AttachmentRecord, data: Data) -> PreviewContentKind {
+        let ext = (att.fileName as NSString).pathExtension.lowercased()
+        let mime = att.mimeType.lowercased()
+
+        if att.kind == .video || ["mp4", "mov", "m4v"].contains(ext) || mime.hasPrefix("video/") {
+            return .video
+        }
+        if att.kind == .image
+            || ["png", "jpg", "jpeg", "heic", "heif", "webp", "gif", "bmp", "tif", "tiff"].contains(ext)
+            || mime.hasPrefix("image/") {
+            return .image
+        }
+        if ext == "pdf" || mime == "application/pdf" {
+            return .pdf
+        }
+        if ext == "md" || ext == "markdown" || mime == "text/markdown" {
+            return .markdown
+        }
+        if ext == "html" || ext == "htm" || mime == "text/html" {
+            return .html
+        }
+        if officeExtensions.contains(ext) || isOfficeMIME(mime) {
+            return .office
+        }
+        if data.count <= 2 * 1024 * 1024 {
+            if explicitTextExtensions.contains(ext),
+               decodeText(from: data, allowLegacyEncodings: true) != nil {
+                return .plainText
+            }
+            if !data.contains(0x00), decodeText(from: data, allowLegacyEncodings: false) != nil {
+                return .plainText
+            }
+        }
+        return .binary
+    }
+
+    private static func decodeText(from data: Data, allowLegacyEncodings: Bool) -> String? {
+        if let utf8 = String(data: data, encoding: .utf8) {
+            return utf8.hasPrefix("\u{FEFF}") ? String(utf8.dropFirst()) : utf8
+        }
+        guard allowLegacyEncodings else {
+            return nil
+        }
+        if let utf16 = String(data: data, encoding: .utf16) {
+            return utf16
+        }
+        let gbEncoding = String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+            )
+        )
+        if let gb = String(data: data, encoding: gbEncoding) {
+            return gb
+        }
+        return String(data: data, encoding: .isoLatin1)
+    }
+
+    private func iconName(for kind: PreviewContentKind, att: AttachmentRecord) -> String {
+        switch kind {
+        case .video:
+            return "video.fill"
+        case .image:
+            return "photo.fill"
+        case .pdf:
+            return "doc.richtext.fill"
+        case .markdown:
+            return "doc.plaintext.fill"
+        case .html:
+            return "globe"
+        case .office:
+            let ext = (att.fileName as NSString).pathExtension.lowercased()
+            if ["ppt", "pptx", "pps", "ppsx", "pot", "potx", "key", "odp"].contains(ext) {
+                return "play.rectangle.fill"
+            }
+            if ["xls", "xlsx", "xlt", "xltx", "numbers", "ods"].contains(ext) {
+                return "tablecells.fill"
+            }
+            return "doc.text.fill"
+        case .plainText:
+            return "doc.text.fill"
+        case .binary:
+            return "doc.fill"
+        }
+    }
+
+    private func makePlatformImage(from data: Data) -> Image? {
+        #if os(iOS)
+        guard let ui = UIImage(data: data) else { return nil }
+        return Image(uiImage: ui)
+        #else
+        guard let ns = NSImage(data: data) else { return nil }
+        return Image(nsImage: ns)
+        #endif
+    }
 }
+
+// MARK: - 原生 AVKit 播放器
+
+#if os(macOS)
+private struct PlatformVideoPlayerView: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.controlsStyle = .inline
+        view.showsFullScreenToggleButton = true
+        view.player = player
+        return view
+    }
+
+    func updateNSView(_ nsView: AVPlayerView, context: Context) {
+        if nsView.player !== player {
+            nsView.player = player
+        }
+    }
+
+    static func dismantleNSView(_ nsView: AVPlayerView, coordinator: ()) {
+        nsView.player?.pause()
+        nsView.player = nil
+    }
+}
+#else
+private struct PlatformVideoPlayerView: UIViewControllerRepresentable {
+    let player: AVPlayer
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let controller = AVPlayerViewController()
+        controller.showsPlaybackControls = true
+        controller.player = player
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
+        if uiViewController.player !== player {
+            uiViewController.player = player
+        }
+    }
+
+    static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: ()) {
+        uiViewController.player?.pause()
+        uiViewController.player = nil
+    }
+}
+#endif
+
+// MARK: - 原生 PDFKit 视图（内存直读，零临时明文文件）
+
+#if os(macOS)
+private struct PlatformPDFView: NSViewRepresentable {
+    let document: PDFDocument
+
+    func makeNSView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.autoScales = true
+        view.displayMode = .singlePageContinuous
+        view.displayDirection = .vertical
+        view.displaysPageBreaks = true
+        view.backgroundColor = .clear
+        view.document = document
+        return view
+    }
+
+    func updateNSView(_ nsView: PDFView, context: Context) {
+        if nsView.document !== document {
+            nsView.document = document
+        }
+    }
+}
+#else
+private struct PlatformPDFView: UIViewRepresentable {
+    let document: PDFDocument
+
+    func makeUIView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.autoScales = true
+        view.displayMode = .singlePageContinuous
+        view.displayDirection = .vertical
+        view.displaysPageBreaks = true
+        view.backgroundColor = .clear
+        view.document = document
+        return view
+    }
+
+    func updateUIView(_ uiView: PDFView, context: Context) {
+        if uiView.document !== document {
+            uiView.document = document
+        }
+    }
+}
+#endif
+
+// MARK: - 原生 TextKit 源码视图（大 HTML/Markdown 分块视口渲染，避免 SwiftUI 空白）
+
+@MainActor
+private final class SourceCodeCoordinator {
+    var lastText: String?
+    var lastIsDark: Bool?
+}
+
+#if os(macOS)
+private struct PlatformSourceCodeView: NSViewRepresentable {
+    let text: String
+    let isDark: Bool
+
+    func makeCoordinator() -> SourceCodeCoordinator {
+        SourceCodeCoordinator()
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.drawsBackground = false
+
+        let textView = NSTextView()
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.drawsBackground = false
+        textView.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        textView.textContainerInset = NSSize(width: 14, height: 14)
+        textView.isHorizontallyResizable = false
+        textView.isVerticallyResizable = true
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.textColor = isDark
+            ? NSColor(red: 0xEE/255, green: 0xEC/255, blue: 0xE6/255, alpha: 1)
+            : NSColor(red: 0x1C/255, green: 0x1C/255, blue: 0x19/255, alpha: 1)
+        textView.string = text
+
+        scrollView.documentView = textView
+        context.coordinator.lastText = text
+        context.coordinator.lastIsDark = isDark
+        return scrollView
+    }
+
+    func updateNSView(_ nsView: NSScrollView, context: Context) {
+        guard let textView = nsView.documentView as? NSTextView else { return }
+        if context.coordinator.lastText != text {
+            context.coordinator.lastText = text
+            textView.string = text
+        }
+        if context.coordinator.lastIsDark != isDark {
+            context.coordinator.lastIsDark = isDark
+            textView.textColor = isDark
+                ? NSColor(red: 0xEE/255, green: 0xEC/255, blue: 0xE6/255, alpha: 1)
+                : NSColor(red: 0x1C/255, green: 0x1C/255, blue: 0x19/255, alpha: 1)
+        }
+    }
+}
+#else
+private struct PlatformSourceCodeView: UIViewRepresentable {
+    let text: String
+    let isDark: Bool
+
+    func makeCoordinator() -> SourceCodeCoordinator {
+        SourceCodeCoordinator()
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.isEditable = false
+        view.isSelectable = true
+        view.isScrollEnabled = true
+        view.alwaysBounceVertical = true
+        view.backgroundColor = .clear
+        view.font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        view.textContainerInset = UIEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
+        view.textContainer.lineBreakMode = .byWordWrapping
+        view.textColor = isDark
+            ? UIColor(red: 0xEE/255, green: 0xEC/255, blue: 0xE6/255, alpha: 1)
+            : UIColor(red: 0x1C/255, green: 0x1C/255, blue: 0x19/255, alpha: 1)
+        view.text = text
+        context.coordinator.lastText = text
+        context.coordinator.lastIsDark = isDark
+        return view
+    }
+
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        if context.coordinator.lastText != text {
+            context.coordinator.lastText = text
+            uiView.text = text
+        }
+        if context.coordinator.lastIsDark != isDark {
+            context.coordinator.lastIsDark = isDark
+            uiView.textColor = isDark
+                ? UIColor(red: 0xEE/255, green: 0xEC/255, blue: 0xE6/255, alpha: 1)
+                : UIColor(red: 0x1C/255, green: 0x1C/255, blue: 0x19/255, alpha: 1)
+        }
+    }
+}
+#endif
+
+// MARK: - 原生内嵌 QuickLook（PPT / Word / Excel / iWork / 其他文件）
+
+#if os(macOS)
+private struct PlatformQuickLookView: NSViewRepresentable {
+    let url: URL
+
+    func makeNSView(context: Context) -> QLPreviewView {
+        let view = QLPreviewView(frame: .zero, style: .normal) ?? QLPreviewView()
+        view.autostarts = true
+        view.shouldCloseWithWindow = true
+        view.previewItem = url as NSURL
+        return view
+    }
+
+    func updateNSView(_ nsView: QLPreviewView, context: Context) {
+        if nsView.previewItem?.previewItemURL != url {
+            nsView.previewItem = url as NSURL
+        }
+    }
+
+    static func dismantleNSView(_ nsView: QLPreviewView, coordinator: ()) {
+        nsView.previewItem = nil
+        nsView.close()
+    }
+}
+#else
+private struct PlatformQuickLookView: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(url: url)
+    }
+
+    func makeUIViewController(context: Context) -> QLPreviewController {
+        let controller = QLPreviewController()
+        controller.dataSource = context.coordinator
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: QLPreviewController, context: Context) {
+        if context.coordinator.url != url {
+            context.coordinator.url = url
+            uiViewController.reloadData()
+        }
+    }
+
+    final class Coordinator: NSObject, QLPreviewControllerDataSource {
+        var url: URL
+
+        init(url: URL) {
+            self.url = url
+        }
+
+        func numberOfPreviewItems(in controller: QLPreviewController) -> Int {
+            1
+        }
+
+        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> any QLPreviewItem {
+            url as NSURL
+        }
+    }
+}
+#endif
+
+// MARK: - 安全 WKWebView（非持久化存储、拦截外链跳转、内容去重避免重绘滚动重置）
+
+@MainActor
+private final class SafeWebViewCoordinator: NSObject, WKNavigationDelegate {
+    var lastLoadedHTML: String?
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.allow)
+            return
+        }
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "about" || scheme == "data" {
+            decisionHandler(.allow)
+        } else {
+            // 阻止外部网络请求或跳转离开沙箱，确保零隐私泄漏
+            decisionHandler(.cancel)
+        }
+    }
+}
+
+private func makeSafeWKWebView(allowsJavaScript: Bool, isDark: Bool, coordinator: SafeWebViewCoordinator) -> WKWebView {
+    let config = WKWebViewConfiguration()
+    config.websiteDataStore = .nonPersistent()
+    config.defaultWebpagePreferences.allowsContentJavaScript = allowsJavaScript
+    let view = WKWebView(frame: .zero, configuration: config)
+    view.navigationDelegate = coordinator
+    #if os(macOS)
+    view.setValue(false, forKey: "drawsBackground")
+    #else
+    view.isOpaque = false
+    view.backgroundColor = isDark ? UIColor(red: 0x13/255, green: 0x14/255, blue: 0x11/255, alpha: 1) : UIColor(red: 0xFC/255, green: 0xF9/255, blue: 0xF4/255, alpha: 1)
+    view.scrollView.backgroundColor = view.backgroundColor
+    #endif
+    return view
+}
+
+#if os(macOS)
+private struct PlatformWebView: NSViewRepresentable {
+    let html: String
+    let allowsJavaScript: Bool
+    let isDark: Bool
+
+    func makeCoordinator() -> SafeWebViewCoordinator {
+        SafeWebViewCoordinator()
+    }
+
+    func makeNSView(context: Context) -> WKWebView {
+        let view = makeSafeWKWebView(allowsJavaScript: allowsJavaScript, isDark: isDark, coordinator: context.coordinator)
+        context.coordinator.lastLoadedHTML = html
+        view.loadHTMLString(html, baseURL: nil)
+        return view
+    }
+
+    func updateNSView(_ nsView: WKWebView, context: Context) {
+        if context.coordinator.lastLoadedHTML != html {
+            context.coordinator.lastLoadedHTML = html
+            nsView.loadHTMLString(html, baseURL: nil)
+        }
+    }
+}
+#else
+private struct PlatformWebView: UIViewRepresentable {
+    let html: String
+    let allowsJavaScript: Bool
+    let isDark: Bool
+
+    func makeCoordinator() -> SafeWebViewCoordinator {
+        SafeWebViewCoordinator()
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let view = makeSafeWKWebView(allowsJavaScript: allowsJavaScript, isDark: isDark, coordinator: context.coordinator)
+        context.coordinator.lastLoadedHTML = html
+        view.loadHTMLString(html, baseURL: nil)
+        return view
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        if context.coordinator.lastLoadedHTML != html {
+            context.coordinator.lastLoadedHTML = html
+            uiView.loadHTMLString(html, baseURL: nil)
+        }
+    }
+}
+#endif

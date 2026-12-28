@@ -35,25 +35,61 @@ final class LiveEndToEndTests: XCTestCase {
         XCTAssertEqual(health.r2Bucket, "easychat")
         XCTAssertEqual(health.maxTTLSeconds, 172_800)
 
-        // 2. 一次性临时连接码握手 + 二次领取拒绝
-        let tokenAtoB = IdentityKeyGenerator.generateDeliveryToken()
-        _ = try await bobClient.registerDeliveryToken(tokenAtoB)
-        let bobPayload = PairingPayload(
-            mailboxID: bobID.identity.mailboxID,
-            displayName: bobID.identity.displayName,
-            ed25519PublicKey: bobID.identity.identityPublicKey,
-            keyAgreementPublicKey: bobID.keyAgreementPublicKey,
-            deliveryToken: tokenAtoB
+        // 2. 单方输码自动完成双向配对（仅 Bob 领取 Alice 连接码 → 自动回发加密 .pairHandshake → Alice 自动添加 Bob）
+        let tokenForAlice = IdentityKeyGenerator.generateDeliveryToken()
+        _ = try await aliceClient.registerDeliveryToken(tokenForAlice)
+        let alicePayload = PairingPayload(
+            mailboxID: aliceID.identity.mailboxID,
+            displayName: aliceID.identity.displayName,
+            ed25519PublicKey: aliceID.identity.identityPublicKey,
+            keyAgreementPublicKey: aliceID.keyAgreementPublicKey,
+            deliveryToken: tokenForAlice
         )
-        let pairResp = try await bobClient.createPairCode(payload: bobPayload)
-        let claimed = try await aliceClient.claimPairCode(pairResp.code)
-        XCTAssertEqual(claimed.mailboxID, bobID.identity.mailboxID)
+        let pairResp = try await aliceClient.createPairCode(payload: alicePayload)
+        let claimedAlice = try await bobClient.claimPairCode(pairResp.code)
+        XCTAssertEqual(claimedAlice.mailboxID, aliceID.identity.mailboxID)
         do {
-            _ = try await aliceClient.claimPairCode(pairResp.code)
+            _ = try await bobClient.claimPairCode(pairResp.code)
             XCTFail("second pair claim must fail")
         } catch {
             // expected 404
         }
+
+        // Bob 自动注册自己的投递令牌并通过加密 .pairHandshake 回传名片给 Alice
+        let tokenAtoB = IdentityKeyGenerator.generateDeliveryToken()
+        _ = try await bobClient.registerDeliveryToken(tokenAtoB)
+        let handshakeCipher = try PairHandshakeCipher.seal(
+            senderSecrets: bobID,
+            recipientMailboxID: claimedAlice.mailboxID,
+            recipientKeyAgreementPublicKey: claimedAlice.keyAgreementPublicKey,
+            senderDeliveryToken: tokenAtoB
+        )
+        let hsMsgID = "live-pair-hs-\(UUID().uuidString)"
+        _ = try await bobClient.sendEnvelope(
+            RelayEnvelope(
+                msgID: hsMsgID,
+                recipientMailboxID: claimedAlice.mailboxID,
+                senderMailboxID: bobID.identity.mailboxID,
+                messageType: .pairHandshake,
+                ciphertext: handshakeCipher
+            ),
+            deliveryToken: claimedAlice.deliveryToken
+        )
+
+        // Alice 无需再输连接码，拉取并解密验签后自动获取 Bob 联系方式与投递令牌
+        let alicePulledHS = try await aliceClient.pullSince(afterSeq: 0, limit: 50)
+        guard let hsEnv = alicePulledHS.first(where: { $0.msgID == hsMsgID }) else {
+            return XCTFail("expected auto-mutual pairHandshake envelope for Alice")
+        }
+        XCTAssertEqual(hsEnv.messageType, .pairHandshake)
+        let autoAddedBob = try PairHandshakeCipher.open(
+            ciphertext: hsEnv.ciphertext,
+            expectedSenderMailboxID: hsEnv.senderMailboxID,
+            recipientSecrets: aliceID
+        )
+        XCTAssertEqual(autoAddedBob.mailboxID, bobID.identity.mailboxID)
+        XCTAssertEqual(autoAddedBob.deliveryToken, tokenAtoB)
+        try await aliceClient.ackAndDestroy(inboxSeq: hsEnv.inboxSeq, msgID: hsEnv.msgID)
 
         // 3. 验证官方 LibSignalClient (macOS Rust FFI) PQXDH + Double Ratchet 全链路
         let aliceCrypto: SignalSessionEngine
@@ -131,6 +167,7 @@ final class LiveEndToEndTests: XCTestCase {
         let sampleFiles: [(name: String, kind: MediaKind, data: Data, expectedParts: Int)] = [
             ("sample.png", .image, Self.makeSamplePNG(), 1),
             ("sample.wav", .audio, Self.makeSampleWAV(), 1),
+            ("sample-10mb.mp4", .video, Self.makeSampleMP4(sizeBytes: 10 * 1024 * 1024), 1),
             ("sample-12mb.mp4", .video, Self.makeSampleMP4(sizeBytes: 12 * 1024 * 1024), 2),
             ("sample.pdf", .document, Self.makeSamplePDF(), 1),
             ("sample.md", .document, Data("# EasyChat 轻聊真实 R2 测试\n\n端到端 10MB 分片加密校验。\n".utf8), 1),
@@ -164,13 +201,12 @@ final class LiveEndToEndTests: XCTestCase {
 
             let restored: Data
             if isRealR2 {
-                // 按 part_count 切片真实 PUT 上传至 Cloudflare R2（非末片严格 >= 5MB 满足 S3/R2 规范）
-                let sliceSize = Int(EasyChatLimits.chunkSizeBytes)
+                // 使用 sliceEncodedStream 无损切分上传至 Cloudflare R2（非末片严格 >= 5MB 满足 S3/R2 规范）
+                let sortedParts = initResp.part_urls.sorted { $0.part_number < $1.part_number }
+                let slices = cipher.sliceEncodedStream(streamData, partCount: sortedParts.count)
+                XCTAssertEqual(slices.count, sortedParts.count)
                 var completedParts: [MediaCompletedPart] = []
-                for part in initResp.part_urls {
-                    let start = (part.part_number - 1) * sliceSize
-                    let end = min(start + sliceSize, streamData.count)
-                    let slice = Data(streamData[start..<end])
+                for (part, slice) in zip(sortedParts, slices) {
                     let done = try await aliceClient.uploadEncryptedPart(
                         urlString: part.url,
                         data: slice,
@@ -184,9 +220,20 @@ final class LiveEndToEndTests: XCTestCase {
                     parts: completedParts
                 )
 
-                // 通过 libsignal 加密发送含 attachment_key 的信封
+                // 通过端到端加密通道发送完整 WireAttachmentPayload 清单（含 fileKey 与 SHA-256）
                 let attMsgID = "live-att-\(sample.name)-\(UUID().uuidString)"
-                let manifestData = Data(initResp.blob_id.utf8)
+                let expectedHashForWire = Data(SHA256.hash(data: sample.data))
+                let wire = WireAttachmentPayload(
+                    blobID: initResp.blob_id,
+                    kind: sample.kind,
+                    fileName: sample.name,
+                    mimeType: "application/octet-stream",
+                    sizeBytes: Int64(sample.data.count),
+                    fileKey: fileKey,
+                    fileSHA256: expectedHashForWire,
+                    chunkSize: initResp.chunk_size
+                )
+                let manifestData = try JSONEncoder().encode(wire)
                 let encManifest = try await aliceCrypto.encrypt(plaintext: manifestData, for: bobID.identity.mailboxID)
                 _ = try await aliceClient.sendEnvelope(RelayEnvelope(
                     msgID: attMsgID,
@@ -197,21 +244,31 @@ final class LiveEndToEndTests: XCTestCase {
                     attachmentKey: objectKey
                 ), deliveryToken: tokenAtoB)
 
-                // Bob 拉取并从 Cloudflare R2 真实下载密文、解密还原
+                // Bob 拉取并解密 WireAttachmentPayload，再从 Cloudflare R2 真实下载密文、解密还原并校验 SHA-256
                 let attEnvs = try await bobClient.pullSince(afterSeq: 0, limit: 50)
                 guard let attEnv = attEnvs.first(where: { $0.msgID == attMsgID }) else {
                     return XCTFail("missing attachment envelope \(sample.name)")
                 }
-                let dlURL = try await bobClient.presignDownload(blobID: initResp.blob_id)
+                let decryptedManifest = try await bobCrypto.decrypt(
+                    ciphertext: SignalCiphertext(type: attEnv.messageType, body: attEnv.ciphertext),
+                    from: aliceID.identity.mailboxID
+                )
+                let rxWire = try JSONDecoder().decode(WireAttachmentPayload.self, from: decryptedManifest)
+                XCTAssertEqual(rxWire.blobID, initResp.blob_id)
+                XCTAssertEqual(rxWire.fileName, sample.name)
+
+                let dlURL = try await bobClient.presignDownload(blobID: rxWire.blobID)
                 let downloadedStream = try await bobClient.downloadEncryptedObject(from: dlURL)
                 XCTAssertNotEqual(downloadedStream, sample.data, "R2 stored bytes must be encrypted")
-                let decodedChunks = try cipher.decodeStream(downloadedStream)
-                restored = try cipher.decrypt(chunks: decodedChunks, fileKey: fileKey, blobID: initResp.blob_id)
+                let rxCipher = ChunkedFileCipher(chunkSize: Int(rxWire.chunkSize))
+                let decodedChunks = try rxCipher.decodeStream(downloadedStream)
+                restored = try rxCipher.decrypt(chunks: decodedChunks, fileKey: rxWire.fileKey, blobID: rxWire.blobID)
+                XCTAssertEqual(Data(SHA256.hash(data: restored)), rxWire.fileSHA256)
 
                 // 签收销毁，同时触发 VPS 删除 R2 对象
                 try await bobClient.ackAndDestroy(inboxSeq: attEnv.inboxSeq, msgID: attEnv.msgID)
                 do {
-                    _ = try await bobClient.presignDownload(blobID: initResp.blob_id)
+                    _ = try await bobClient.presignDownload(blobID: rxWire.blobID)
                     XCTFail("R2 attachment lease must be destroyed after ClientAck")
                 } catch {
                     // expected 404

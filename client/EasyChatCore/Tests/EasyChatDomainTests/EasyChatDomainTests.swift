@@ -33,4 +33,52 @@ final class EasyChatDomainTests: XCTestCase {
             XCTAssertEqual(err as? MediaQuotaError, .invalidSize(0))
         }
     }
+
+    func testMarkdownHTMLRendererBlocksTablesCodeAndXSS() {
+        let md = """
+        # 代理配置报告
+
+        - 第一项：使用 `http://127.0.0.1:1087`
+        - 第二项：**加粗** 与 *斜体* 和 ~~删除~~
+
+        1. 步骤一
+        2. 步骤二
+
+        > 引用说明 <script>alert(1)</script>
+
+        | Agent | 配置 | 状态 |
+        | :--- | :---: | ---: |
+        | Codex | `respect_system_proxy = true` | 已生效 |
+
+        ```bash
+        echo "<tag>"
+        ```
+
+        [安全链接](https://example.com) [危险链接](javascript:alert(1))
+        """
+
+        let light = MarkdownHTMLRenderer.renderDocument(markdown: md, isDark: false)
+        XCTAssertTrue(light.contains("<h1>代理配置报告</h1>"))
+        XCTAssertTrue(light.contains("<code>http://127.0.0.1:1087</code>"))
+        XCTAssertTrue(light.contains("<strong>加粗</strong>"))
+        XCTAssertTrue(light.contains("<em>斜体</em>"))
+        XCTAssertTrue(light.contains("<del>删除</del>"))
+        XCTAssertTrue(light.contains("<ul><li>"))
+        XCTAssertTrue(light.contains("<ol><li>"))
+        XCTAssertTrue(light.contains("<blockquote>"))
+        XCTAssertTrue(light.contains("<div class=\"table-wrap\"><table>"))
+        XCTAssertTrue(light.contains("<th style=\"text-align:center\">配置</th>"))
+        XCTAssertTrue(light.contains("<th style=\"text-align:right\">状态</th>"))
+        XCTAssertTrue(light.contains("<code>respect_system_proxy = true</code>"))
+        XCTAssertTrue(light.contains("<pre><code class=\"language-bash\">echo &quot;&lt;tag&gt;&quot;</code></pre>"))
+        XCTAssertFalse(light.contains("<script>alert(1)</script>"))
+        XCTAssertTrue(light.contains("&lt;script&gt;alert(1)&lt;/script&gt;"))
+        XCTAssertTrue(light.contains("<a href=\"https://example.com\">安全链接</a>"))
+        XCTAssertFalse(light.contains("javascript:alert(1)"))
+        XCTAssertTrue(light.contains("#FCF9F4"))
+        XCTAssertTrue(light.contains("Content-Security-Policy"))
+
+        let dark = MarkdownHTMLRenderer.renderDocument(markdown: "# 暗黑", isDark: true)
+        XCTAssertTrue(dark.contains("#131411"))
+    }
 }

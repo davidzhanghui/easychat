@@ -168,6 +168,10 @@ public actor EncryptedVaultStore: LocalMessageStore {
             .sorted { $0.createdAt < $1.createdAt }
     }
 
+    public func hasMessage(msgID: String) -> Bool {
+        snapshot.messages.contains { $0.msgID == msgID }
+    }
+
     public func lastMessage(in conversationID: String) -> ChatMessage? {
         snapshot.messages
             .filter { $0.conversationID == conversationID }

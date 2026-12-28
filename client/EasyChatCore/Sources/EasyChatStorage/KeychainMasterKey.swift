@@ -6,9 +6,19 @@ public protocol MasterKeyProvider: Sendable {
     func loadOrCreateMasterKey() throws -> Data
 }
 
-public enum KeychainError: Error, Sendable {
+public enum KeychainError: LocalizedError, Sendable {
     case unexpectedStatus(OSStatus)
     case invalidKeyData
+
+    public var errorDescription: String? {
+        switch self {
+        case .unexpectedStatus(let status):
+            let hint = status == errSecMissingEntitlement ? "：缺少应用签名或 Keychain 权限" : ""
+            return "Keychain 访问失败（OSStatus \(status)\(hint)）"
+        case .invalidKeyData:
+            return "Keychain 主密钥数据损坏或长度无效"
+        }
+    }
 }
 
 /// 生产级 Keychain 256-bit 主密钥存储器（仅限本机解锁后访问，不参与 iCloud 备份）。

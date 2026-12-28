@@ -7,6 +7,26 @@ import Security
 /// 彻底防御中间人攻击、伪造证书及明文嗅探。仅用于 VPS 连接，绝不应用于 Cloudflare R2 预签名 URL。
 public final class PinnedTLSSessionDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
     public let normalizedPinHex: String
+    private let lock = NSLock()
+    private var _lastRejectionReason: String?
+
+    public var lastRejectionReason: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lastRejectionReason
+    }
+
+    public func clearRejectionReason() {
+        lock.lock()
+        _lastRejectionReason = nil
+        lock.unlock()
+    }
+
+    private func setRejectionReason(_ reason: String?) {
+        lock.lock()
+        _lastRejectionReason = reason
+        lock.unlock()
+    }
 
     public init(pinnedCertSHA256: String) {
         self.normalizedPinHex = Self.normalizeHex(pinnedCertSHA256)
@@ -14,10 +34,7 @@ public final class PinnedTLSSessionDelegate: NSObject, URLSessionDelegate, @unch
     }
 
     public static func normalizeHex(_ raw: String) -> String {
-        raw.lowercased()
-            .replacingOccurrences(of: ":", with: "")
-            .replacingOccurrences(of: " ", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        raw.lowercased().filter { !$0.isWhitespace && $0 != ":" }
     }
 
     /// 常量时间比对证书 DER 字节的 SHA-256 摘要与期望的十六进制指纹。
@@ -51,15 +68,23 @@ public final class PinnedTLSSessionDelegate: NSObject, URLSessionDelegate, @unch
             completionHandler(.performDefaultHandling, nil)
             return
         }
+        guard normalizedPinHex.count == 64 else {
+            setRejectionReason("SHA-256 指纹应为 64 位十六进制（当前 \(normalizedPinHex.count) 位）")
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
         guard let chain = SecTrustCopyCertificateChain(serverTrust) as? [SecCertificate],
               let leafCert = chain.first else {
+            setRejectionReason("未能读取服务端 TLS 证书链")
             completionHandler(.cancelAuthenticationChallenge, nil)
             return
         }
         let derData = SecCertificateCopyData(leafCert) as Data
         if Self.matchesPin(certificateDER: derData, expectedSHA256Hex: normalizedPinHex) {
+            setRejectionReason(nil)
             completionHandler(.useCredential, URLCredential(trust: serverTrust))
         } else {
+            setRejectionReason("服务端证书 SHA-256 指纹不匹配（请核对 .tls_sha256.txt）")
             completionHandler(.cancelAuthenticationChallenge, nil)
         }
     }

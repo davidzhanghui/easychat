@@ -196,6 +196,7 @@ public struct RelayNodeStatus: Sendable, Equatable {
     public let maxTTLSeconds: Int64
     public let r2Bucket: String
     public let lastCheckedAt: Date?
+    public let lastError: String?
 
     public init(
         serverURL: String,
@@ -204,7 +205,8 @@ public struct RelayNodeStatus: Sendable, Equatable {
         pendingEnvelopes: Int64 = 0,
         maxTTLSeconds: Int64 = Int64(EasyChatLimits.maxServerTTLSeconds),
         r2Bucket: String = EasyChatLimits.r2BucketName,
-        lastCheckedAt: Date? = nil
+        lastCheckedAt: Date? = nil,
+        lastError: String? = nil
     ) {
         self.serverURL = serverURL
         self.isReachable = isReachable
@@ -213,6 +215,7 @@ public struct RelayNodeStatus: Sendable, Equatable {
         self.maxTTLSeconds = maxTTLSeconds
         self.r2Bucket = r2Bucket
         self.lastCheckedAt = lastCheckedAt
+        self.lastError = lastError
     }
 }
 
@@ -354,6 +357,44 @@ public struct BackupArchivePayload: Sendable, Codable, Equatable {
         self.messages = messages
         self.lastAckedSeq = lastAckedSeq
         self.attachmentDataBase64 = attachmentDataBase64
+    }
+}
+
+/// 随端到端加密信封传输的附件解密清单（服务端永不可见明文、文件名与解密密钥）。
+public struct WireAttachmentPayload: Sendable, Codable, Equatable {
+    public let version: Int
+    public let blobID: String
+    public let kind: MediaKind
+    public let fileName: String
+    public let mimeType: String
+    public let sizeBytes: Int64
+    public let durationSeconds: Double?
+    public let fileKey: Data
+    public let fileSHA256: Data
+    public let chunkSize: Int64
+
+    public init(
+        version: Int = 1,
+        blobID: String,
+        kind: MediaKind,
+        fileName: String,
+        mimeType: String,
+        sizeBytes: Int64,
+        durationSeconds: Double? = nil,
+        fileKey: Data,
+        fileSHA256: Data,
+        chunkSize: Int64 = EasyChatLimits.chunkSizeBytes
+    ) {
+        self.version = version
+        self.blobID = blobID
+        self.kind = kind
+        self.fileName = fileName
+        self.mimeType = mimeType
+        self.sizeBytes = sizeBytes
+        self.durationSeconds = durationSeconds
+        self.fileKey = fileKey
+        self.fileSHA256 = fileSHA256
+        self.chunkSize = chunkSize
     }
 }
 

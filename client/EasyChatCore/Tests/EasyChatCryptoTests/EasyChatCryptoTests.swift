@@ -80,4 +80,64 @@ final class EasyChatCryptoTests: XCTestCase {
         XCTAssertEqual(p1, secret)
         XCTAssertEqual(p2, secret)
     }
+
+    func testSliceEncodedStreamBoundarySizes() throws {
+        let chunkSize = Int(EasyChatLimits.chunkSizeBytes)
+        let cipher = ChunkedFileCipher(chunkSize: chunkSize)
+        let key = ChunkedFileCipher.generateFileKey()
+
+        let cases: [(name: String, size: Int, expectedParts: Int)] = [
+            ("7KB", 7 * 1024, 1),
+            ("exact10MiB", chunkSize, 1),
+            ("10MiBPlus1", chunkSize + 1, 2),
+            ("12MiB", 12 * 1024 * 1024, 2),
+        ]
+
+        for tc in cases {
+            let input = Data(repeating: 0x3C, count: tc.size)
+            let blobID = "blob-slice-\(tc.name)"
+            let chunks = try cipher.encrypt(data: input, fileKey: key, blobID: blobID)
+            let streamData = cipher.encodeStream(chunks)
+            let slices = cipher.sliceEncodedStream(streamData, partCount: tc.expectedParts)
+
+            XCTAssertEqual(slices.count, tc.expectedParts, "slice count mismatch for \(tc.name)")
+            if tc.expectedParts > 1 {
+                for idx in 0..<(tc.expectedParts - 1) {
+                    XCTAssertEqual(slices[idx].count, chunkSize, "non-final slice \(idx) must be exact chunkSize for \(tc.name)")
+                }
+            }
+            var reassembled = Data()
+            for s in slices {
+                reassembled.append(s)
+            }
+            XCTAssertEqual(reassembled.count, streamData.count, "reassembled byte count mismatch for \(tc.name)")
+
+            let decoded = try cipher.decodeStream(reassembled)
+            let restored = try cipher.decrypt(chunks: decoded, fileKey: key, blobID: blobID)
+            XCTAssertEqual(restored, input, "plaintext mismatch for \(tc.name)")
+        }
+    }
+
+    func testWireAttachmentPayloadCodableRoundTrip() throws {
+        let key = ChunkedFileCipher.generateFileKey()
+        let sha = Data(repeating: 0x7E, count: 32)
+        let payload = WireAttachmentPayload(
+            blobID: "blob-wire-001",
+            kind: .video,
+            fileName: "demo.mp4",
+            mimeType: "video/mp4",
+            sizeBytes: 6_291_456,
+            durationSeconds: 12.5,
+            fileKey: key,
+            fileSHA256: sha,
+            chunkSize: EasyChatLimits.chunkSizeBytes
+        )
+        let encoded = try JSONEncoder().encode(payload)
+        let decoded = try JSONDecoder().decode(WireAttachmentPayload.self, from: encoded)
+        XCTAssertEqual(decoded, payload)
+
+        // 确保纯文本 MessageContent 不会被误判为 WireAttachmentPayload
+        let textData = try JSONEncoder().encode(MessageContent.text("你好，轻聊"))
+        XCTAssertNil(try? JSONDecoder().decode(WireAttachmentPayload.self, from: textData))
+    }
 }

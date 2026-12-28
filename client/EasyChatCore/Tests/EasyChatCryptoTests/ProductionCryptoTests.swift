@@ -80,4 +80,58 @@ final class ProductionCryptoTests: XCTestCase {
 
         XCTAssertThrowsError(try EncryptedBackupArchive.open(sealed, passphrase: "wrong-passphrase"))
     }
+
+    func testPairHandshakeCipherRoundTripAndTamperRejection() throws {
+        let alice = IdentityKeyGenerator.generateIdentity(displayName: "Alice-Mac")
+        let bob = IdentityKeyGenerator.generateIdentity(displayName: "Bob-iOS")
+        let eve = IdentityKeyGenerator.generateIdentity(displayName: "Eve")
+        let bobToken = IdentityKeyGenerator.generateDeliveryToken()
+
+        let sealed = try PairHandshakeCipher.seal(
+            senderSecrets: bob,
+            recipientMailboxID: alice.identity.mailboxID,
+            recipientKeyAgreementPublicKey: alice.keyAgreementPublicKey,
+            senderDeliveryToken: bobToken
+        )
+
+        let opened = try PairHandshakeCipher.open(
+            ciphertext: sealed,
+            expectedSenderMailboxID: bob.identity.mailboxID,
+            recipientSecrets: alice
+        )
+        XCTAssertEqual(opened.mailboxID, bob.identity.mailboxID)
+        XCTAssertEqual(opened.displayName, "Bob-iOS")
+        XCTAssertEqual(opened.deliveryToken, bobToken)
+
+        // 篡改密文必须失败
+        var tampered = sealed
+        tampered[tampered.count - 1] ^= 0xFF
+        XCTAssertThrowsError(try PairHandshakeCipher.open(
+            ciphertext: tampered,
+            expectedSenderMailboxID: bob.identity.mailboxID,
+            recipientSecrets: alice
+        ))
+
+        // 错误接收方私钥必须失败
+        XCTAssertThrowsError(try PairHandshakeCipher.open(
+            ciphertext: sealed,
+            expectedSenderMailboxID: bob.identity.mailboxID,
+            recipientSecrets: eve
+        ))
+
+        // 伪造 senderMailboxID 必须失败
+        XCTAssertThrowsError(try PairHandshakeCipher.open(
+            ciphertext: sealed,
+            expectedSenderMailboxID: eve.identity.mailboxID,
+            recipientSecrets: alice
+        ))
+    }
+
+    func testPairingCodeParserExtractsValidCodes() {
+        XCTAssertEqual(PairingCodeParser.extractCode(from: "EC-8942-K7M3"), "EC-8942-K7M3")
+        XCTAssertEqual(PairingCodeParser.extractCode(from: "  ec-8942-k7m3 \n"), "EC-8942-K7M3")
+        XCTAssertEqual(PairingCodeParser.extractCode(from: "easychat://pair?code=ec-ab12-cd34&v=1"), "EC-AB12-CD34")
+        XCTAssertNil(PairingCodeParser.extractCode(from: "https://example.com/hello"))
+        XCTAssertNil(PairingCodeParser.extractCode(from: "EC-12-34"))
+    }
 }

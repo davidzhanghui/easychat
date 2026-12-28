@@ -15,6 +15,8 @@ public struct MediaPreviewView: View {
     let message: ChatMessage
 
     @State private var imageData: Data?
+    @State private var isLoading = true
+    @State private var loadError: String?
     @State private var scale: CGFloat = 1.0
 
     public init(store: AppStore, message: ChatMessage) {
@@ -36,13 +38,33 @@ public struct MediaPreviewView: View {
                                 .onChanged { val in scale = max(1, min(val, 4)) }
                                 .onEnded { _ in if scale < 1.05 { scale = 1 } }
                         )
-                } else {
+                } else if let loadError {
+                    VStack(spacing: 12) {
+                        Image(systemName: "photo.badge.exclamationmark")
+                            .font(.system(size: 38))
+                            .foregroundStyle(.white.opacity(0.85))
+                        Text(loadError)
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.85))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal)
+                    }
+                } else if isLoading {
                     VStack(spacing: 12) {
                         ProgressView()
                             .tint(.white)
                         Text("正在从本机加密库解密图片…")
                             .font(.caption)
                             .foregroundStyle(.white.opacity(0.8))
+                    }
+                } else {
+                    VStack(spacing: 12) {
+                        Image(systemName: "photo.badge.exclamationmark")
+                            .font(.system(size: 38))
+                            .foregroundStyle(.white.opacity(0.85))
+                        Text("无法解码该图片")
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.85))
                     }
                 }
             }
@@ -59,11 +81,20 @@ public struct MediaPreviewView: View {
                 }
             }
         }
+        #if os(macOS)
         .frame(minWidth: 520, minHeight: 420)
+        #endif
         .task {
-            if let att = message.content.attachment {
-                imageData = await store.loadAttachmentBytes(for: att)
+            defer { isLoading = false }
+            guard let att = message.content.attachment else {
+                loadError = "未找到图片附件信息"
+                return
             }
+            guard let data = await store.loadAttachmentBytes(for: att) else {
+                loadError = "无法从本机加密库读取并解密该图片"
+                return
+            }
+            imageData = data
         }
     }
 

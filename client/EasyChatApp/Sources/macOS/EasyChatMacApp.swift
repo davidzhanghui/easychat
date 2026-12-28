@@ -3,6 +3,7 @@ import SwiftUI
 
 @main
 struct EasyChatMacApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @State private var store = AppStore()
 
     var body: some Scene {
@@ -15,6 +16,11 @@ struct EasyChatMacApp: App {
                 }
         }
         .defaultSize(width: 1280, height: 840)
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active, store.isReady, store.identitySecrets != nil {
+                Task { await store.ensureRelayConnected() }
+            }
+        }
     }
 }
 

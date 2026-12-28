@@ -8,6 +8,7 @@ public struct OnboardingView: View {
 
     @State private var displayName: String = ""
     @State private var serverURL: String = ""
+    @State private var pinnedCertSHA256: String = ""
     @State private var isWorking = false
     @State private var showImportHint = false
 
@@ -86,6 +87,26 @@ public struct OnboardingView: View {
                                     RoundedRectangle(cornerRadius: 12)
                                         .stroke(EasyChatTheme.outline(scheme), lineWidth: 1)
                                 )
+                            if shouldWarnPlaintextHTTP {
+                                Text("远程中转节点需使用 https://，无域名自签名节点请同时填写下方 SHA-256 指纹")
+                                    .font(.caption2)
+                                    .foregroundStyle(EasyChatTheme.primary(scheme))
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("TLS 证书固定 SHA-256 指纹（自签名 HTTPS 必填）")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+                            TextField("64 位十六进制指纹（使用公共域名 CA 时留空）", text: $pinnedCertSHA256)
+                                .textFieldStyle(.plain)
+                                .font(.system(.caption, design: .monospaced))
+                                .padding(12)
+                                .background(EasyChatTheme.surfaceLow(scheme), in: RoundedRectangle(cornerRadius: 12))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12)
+                                        .stroke(EasyChatTheme.outline(scheme), lineWidth: 1)
+                                )
                         }
 
                         // 安全提示
@@ -116,6 +137,7 @@ public struct OnboardingView: View {
                                 if !targetURL.isEmpty {
                                     store.serverURLInput = targetURL
                                 }
+                                store.pinnedCertSHA256Input = pinnedCertSHA256.trimmingCharacters(in: .whitespacesAndNewlines)
                                 await store.createLocalIdentity(displayName: displayName)
                                 isWorking = false
                             }
@@ -159,10 +181,15 @@ public struct OnboardingView: View {
                 .frame(maxWidth: 520)
                 .frame(maxWidth: .infinity)
             }
+            .scrollDismissesKeyboard(.interactively)
+            .keyboardDismissToolbar()
         }
         .onAppear {
             if serverURL.isEmpty {
                 serverURL = store.serverURLInput
+            }
+            if pinnedCertSHA256.isEmpty {
+                pinnedCertSHA256 = store.pinnedCertSHA256Input
             }
         }
         .alert("从备份恢复", isPresented: $showImportHint) {
@@ -170,5 +197,11 @@ public struct OnboardingView: View {
         } message: {
             Text("创建临时本机身份后，可在「导出记录与换机迁移」页面选择 .ecbk 文件并输入口令完整恢复。")
         }
+    }
+
+    private var shouldWarnPlaintextHTTP: Bool {
+        let trimmed = serverURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard trimmed.hasPrefix("http://") else { return false }
+        return !trimmed.hasPrefix("http://127.0.0.1") && !trimmed.hasPrefix("http://localhost")
     }
 }

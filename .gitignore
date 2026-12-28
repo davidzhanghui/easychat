@@ -32,6 +32,7 @@ server/coverage.out
 
 # Client / Swift / Xcode build artifacts
 .build/
+.swiftpm/
 client/EasyChatCore/.build/
 client/Vendor/LibSignalFfi.xcframework/
 client/Vendor/*.zip

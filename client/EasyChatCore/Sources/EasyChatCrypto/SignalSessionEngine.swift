@@ -224,6 +224,8 @@ public actor LibSignalSessionAdapter: SignalSessionEngine {
                     identityStore: store,
                     context: context
                 )
+            case .pairHandshake:
+                throw SignalEngineError.decryptionFailed
             }
         } catch {
             throw SignalEngineError.decryptionFailed

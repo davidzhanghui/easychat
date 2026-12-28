@@ -34,6 +34,26 @@ message RelayEnvelope {
   int64 created_at_unix = 10;      // 服务端入库时间戳
 }
 
+// /v1/media/complete 的 JSON 字段契约。凭证只用于投递，不写入转发信封。
+message MediaCompleteRequest {
+  message Part {
+    int32 part_number = 1;
+    string etag = 2;
+  }
+  string blob_id = 1;
+  string upload_id = 2;
+  repeated Part parts = 3;
+  bool recover_claim = 4; // 限上传者，在未绑定且未过期时轮换投递凭证
+}
+
+message MediaCompleteResponse {
+  string blob_id = 1;
+  string object_key = 2;
+  bool completed = 3;
+  optional string claim_token = 4;
+  int64 expires_at = 5;
+}
+
 // AttachmentDescriptor 位于 E2EE 解密后的明文 MessagePayload 内部，服务端永不可见
 message AttachmentDescriptor {
   string blob_id = 1;         // R2 临时对象 ID

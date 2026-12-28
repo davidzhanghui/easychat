@@ -12,9 +12,13 @@ let vendorDir = URL(fileURLWithPath: packageRoot)
 let xcframeworkPath = vendorDir.appendingPathComponent("LibSignalFfi.xcframework").path
 let libsignalSrcPath = vendorDir.appendingPathComponent("libsignal").path
 let forcePureSwift = Context.environment["EASYCHAT_FORCE_PURE_SWIFT"] == "1"
-let useLocalLibSignal = !forcePureSwift
-    && FileManager.default.fileExists(atPath: xcframeworkPath)
+let requireLibSignal = Context.environment["EASYCHAT_REQUIRE_LIBSIGNAL"] == "1"
+let hasLocalLibSignal = FileManager.default.fileExists(atPath: xcframeworkPath)
     && FileManager.default.fileExists(atPath: libsignalSrcPath + "/Package.swift")
+if requireLibSignal && (!hasLocalLibSignal || forcePureSwift) {
+    fatalError("EASYCHAT_REQUIRE_LIBSIGNAL=1 requires local Vendor/libsignal and Vendor/LibSignalFfi.xcframework without EASYCHAT_FORCE_PURE_SWIFT")
+}
+let useLocalLibSignal = !forcePureSwift && hasLocalLibSignal
 
 var packageDeps: [Package.Dependency] = []
 var cryptoTargetDeps: [Target.Dependency] = ["EasyChatDomain"]

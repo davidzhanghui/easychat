@@ -6,10 +6,14 @@ import EasyChatTransport
 import Foundation
 import SwiftUI
 
+#if !DEBUG && !canImport(LibSignalClient)
+#error("Release builds MUST link official signalapp/libsignal (LibSignalClient)")
+#endif
+
 /// EasyChat 全局状态中枢（`@MainActor @Observable`），统一连接：
-/// - `EncryptedVaultStore`（AES-256-GCM 零明文加密本地库）
-/// - `DoubleRatchetSessionEngine`（前向安全棘轮）
-/// - `URLSessionRelayClient`（HTTP/WSS/R2 10MB 分片直传）
+/// - `EncryptedVaultStore`（AES-256-GCM 零明文加密本地库 + ECVB1 流式分块附件）
+/// - `LibSignalSessionAdapter`（官方 `signalapp/libsignal` v0.110.0 PQXDH + Double Ratchet）
+/// - `URLSessionRelayClient`（HTTP/WSS/R2 流式分片直传与直下）
 /// - `NearbyMigrationService`（Bonjour 局域网近场发现）
 @MainActor
 @Observable
@@ -45,7 +49,10 @@ public final class AppStore {
     public let voiceRecorder = VoiceRecorder()
     private let nearbyService = NearbyMigrationService()
     private let relayClient = URLSessionRelayClient(baseURLString: "http://127.0.0.1:8080")
-    private let ratchetEngine = DoubleRatchetSessionEngine()
+    private var restoring = false
+    private var activeOperations = 0
+    private var ackRetries: [String: Task<Void, Never>] = [:]
+    private var hasUploadedPreKeys = false
     private var vault: EncryptedVaultStore?
     private var lastMessagesByConversation: [String: ChatMessage] = [:]
     private var inFlightIncomingMsgIDs: Set<String> = []
@@ -83,13 +90,20 @@ public final class AppStore {
             self.serverURLInput = await store.loadRelayServerURL()
             self.pinnedCertSHA256Input = await store.loadPinnedCertSHA256()
 
-            if let snapData = await store.loadRatchetSnapshotsData(),
-               let snaps = try? JSONDecoder().decode([RatchetSessionSnapshot].self, from: snapData) {
-                await ratchetEngine.restoreSnapshots(snaps)
-            }
-
             await refreshFromVault()
             if let id = identitySecrets {
+                if let savedState = await store.loadSignalStateData(), !savedState.isEmpty {
+                    let adapter = try LibSignalSessionAdapter(localMailboxID: id.identity.mailboxID, persistedState: savedState)
+                    if let obj = try? JSONSerialization.jsonObject(with: savedState) as? [String: Any],
+                       (obj["schemaVersion"] as? Int) != 2 || (obj["localMailboxID"] as? String) != id.identity.mailboxID {
+                        let upgraded = try await adapter.exportState()
+                        try await store.commitSignalState(upgraded, replacing: savedState)
+                    }
+                } else {
+                    let adapter = try LibSignalSessionAdapter(localMailboxID: id.identity.mailboxID)
+                    let initial = try await adapter.exportState()
+                    try await store.commitSignalState(initial, replacing: nil)
+                }
                 await relayClient.configure(baseURLString: serverURLInput, identity: id, pinnedCertSHA256: pinnedCertSHA256Input)
                 await checkRelayHealth()
                 await connectAndSyncIfReachable()
@@ -110,18 +124,23 @@ public final class AppStore {
     // MARK: - 身份创建与指纹
 
     public func createLocalIdentity(displayName: String) async {
+        guard !restoring else { return }
+        activeOperations += 1
+        defer { activeOperations -= 1 }
         let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let vault else { return }
 
         let secrets = IdentityKeyGenerator.generateIdentity(displayName: trimmed)
         do {
-            try await vault.saveIdentity(secrets)
+            let engine = try LibSignalSessionAdapter(localMailboxID: secrets.identity.mailboxID)
+            try await vault.saveIdentity(secrets, signalState: engine.exportState())
             try await vault.saveRelayServerURL(serverURLInput)
             try await vault.savePinnedCertSHA256(pinnedCertSHA256Input)
             self.identitySecrets = secrets
+            self.hasUploadedPreKeys = false
             await relayClient.configure(baseURLString: serverURLInput, identity: secrets, pinnedCertSHA256: pinnedCertSHA256Input)
             await refreshFromVault()
-            statusBanner = "已在本机生成加密身份，服务端不留存账号信息"
+            statusBanner = "已在本机生成加密身份（Signal PQXDH），服务端不留存账号信息"
             await checkRelayHealth()
             await connectAndSyncIfReachable()
         } catch {
@@ -176,6 +195,9 @@ public final class AppStore {
     // MARK: - 发送消息（严格执行配额校验与 E2EE 加密）
 
     public func sendText(_ text: String) async {
+        guard !restoring else { return }
+        activeOperations += 1
+        defer { activeOperations -= 1 }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let contact = selectedContact(), let vault, let me = identitySecrets else { return }
 
@@ -191,9 +213,8 @@ public final class AppStore {
             try await vault.appendChatMessage(chatMsg)
             await refreshFromVault()
 
-            try await ensureRatchetSession(with: contact, me: me)
             let payload = try JSONEncoder().encode(MessageContent.text(trimmed))
-            let cipher = try await ratchetEngine.encrypt(plaintext: payload, for: contact.mailboxID)
+            let cipher = try await encryptAndCommit(payload, for: contact, me: me, vault: vault)
             let env = RelayEnvelope(
                 msgID: msgID,
                 recipientMailboxID: contact.mailboxID,
@@ -203,7 +224,6 @@ public final class AppStore {
             )
             let ack = try await relayClient.sendEnvelope(env, deliveryToken: contact.deliveryToken)
             try await vault.updateChatMessageState(msgID: msgID, state: .relayAccepted)
-            try await persistRatchetSnapshots()
             statusBanner = "已加密送达中转（序号 #\(ack.inboxSeq)）"
             await refreshFromVault()
         } catch {
@@ -213,19 +233,48 @@ public final class AppStore {
         }
     }
 
+    /// 内存字节发送薄包装：写入临时文件后复用全流式 `sendAttachment(fileURL:)`，结束后自动删除临时文件。
     public func sendAttachment(data: Data, fileName: String, mimeType: String, kind: MediaKind, duration: Double? = nil) async {
+        guard !restoring else { return }
+        activeOperations += 1
+        defer { activeOperations -= 1 }
+        let fm = FileManager.default
+        let tempURL = fm.temporaryDirectory.appendingPathComponent("easychat-send-\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: tempURL) }
+        do {
+            try data.write(to: tempURL, options: .atomic)
+        } catch {
+            errorBanner = "准备临时附件失败：\(error.localizedDescription)"
+            return
+        }
+        await sendAttachment(fileURL: tempURL, fileName: fileName, mimeType: mimeType, kind: kind, duration: duration)
+    }
+
+    /// 全流式低内存附件发送：基于文件句柄逐块加密与分片直传 R2，失败/取消自动清理临时文件并主动 Abort 远端上传。
+    public func sendAttachment(fileURL: URL, fileName: String, mimeType: String, kind: MediaKind, duration: Double? = nil) async {
+        guard !restoring else { return }
+        activeOperations += 1
+        defer { activeOperations -= 1 }
         guard let contact = selectedContact(), let vault, let me = identitySecrets else { return }
+        let fm = FileManager.default
         let msgID = UUID().uuidString.lowercased()
         let localBlobID = UUID().uuidString.lowercased()
+        let tempCipherURL = fm.temporaryDirectory.appendingPathComponent("easychat-enc-\(UUID().uuidString).bin")
+        defer { try? fm.removeItem(at: tempCipherURL) }
+
+        var activeInit: (blobID: String, uploadID: String)?
+        var completedUpload = false
         do {
-            _ = try validateMediaQuota(kind: kind, sizeBytes: Int64(data.count))
-            let relPath = try await vault.writeEncryptedAttachment(blobID: localBlobID, data: data)
+            let attrs = try fm.attributesOfItem(atPath: fileURL.path)
+            let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            _ = try validateMediaQuota(kind: kind, sizeBytes: fileSize)
+            let relPath = try await vault.writeEncryptedAttachment(blobID: localBlobID, fromFile: fileURL)
             let record = AttachmentRecord(
                 blobID: localBlobID,
                 kind: kind,
                 fileName: fileName,
                 mimeType: mimeType,
-                sizeBytes: Int64(data.count),
+                sizeBytes: fileSize,
                 localRelativePath: relPath,
                 durationSeconds: duration
             )
@@ -240,69 +289,85 @@ public final class AppStore {
             await refreshFromVault()
 
             // 1. 申请 R2 预签名分片上传地址（硬约束：视频 ≤200MiB、非视频 ≤50MiB、10MiB/片）
-            let initResp = try await relayClient.initMediaUpload(kind: kind, sizeBytes: Int64(data.count))
+            let initResp = try await relayClient.initMediaUpload(kind: kind, sizeBytes: fileSize)
+            activeInit = (initResp.blob_id, initResp.upload_id)
             let fileCipher = ChunkedFileCipher(chunkSize: Int(initResp.chunk_size))
             let fileKey = ChunkedFileCipher.generateFileKey()
-            let fileSHA256 = Data(SHA256.hash(data: data))
 
-            // 2. 本地分片 AES-256-GCM 加密并按 Multipart 分片边界无损切分直传 R2
-            let chunks = try fileCipher.encrypt(data: data, fileKey: fileKey, blobID: initResp.blob_id)
-            let streamData = fileCipher.encodeStream(chunks)
+            // 2. 流式 AES-256-GCM 加密写入临时密文文件，同步增量计算 SHA-256
+            let encResult = try fileCipher.encryptFile(
+                at: fileURL,
+                to: tempCipherURL,
+                fileKey: fileKey,
+                blobID: initResp.blob_id
+            )
             let sortedParts = initResp.part_urls.sorted { $0.part_number < $1.part_number }
-            let slices = fileCipher.sliceEncodedStream(streamData, partCount: sortedParts.count)
-            guard slices.count == sortedParts.count else {
+            let ranges = fileCipher.expectedPartByteRanges(
+                totalCiphertextSize: encResult.ciphertextSize,
+                partCount: sortedParts.count
+            )
+            guard ranges.count == sortedParts.count else {
                 throw RelayClientError.mediaPartUploadFailed(0)
             }
 
             var completedParts: [MediaCompletedPart] = []
             completedParts.reserveCapacity(sortedParts.count)
-            for (part, slice) in zip(sortedParts, slices) {
+            for (part, range) in zip(sortedParts, ranges) {
+                try Task.checkCancellation()
                 let done = try await relayClient.uploadEncryptedPart(
                     urlString: part.url,
-                    data: slice,
+                    fileURL: tempCipherURL,
+                    offset: range.offset,
+                    length: range.length,
                     partNumber: part.part_number
                 )
                 completedParts.append(done)
             }
 
-            let objectKey = try await relayClient.completeMediaUpload(
+            let completeResp = try await relayClient.completeMediaUpload(
                 blobID: initResp.blob_id,
                 uploadID: initResp.upload_id,
                 parts: completedParts
             )
+            completedUpload = true
+            guard let claimToken = completeResp.claim_token, !claimToken.isEmpty else {
+                throw RelayClientError.decodingFailed
+            }
 
-            // 3. 将随机 fileKey + SHA-256 + 附件元信息通过端到端加密信封发给对方
-            try await ensureRatchetSession(with: contact, me: me)
+            // 3. 将随机 fileKey + SHA-256 + 附件元信息通过官方 libsignal PQXDH 信封发给对方，并携带一次性 claimToken 绑定租约
             let wire = WireAttachmentPayload(
                 blobID: initResp.blob_id,
                 kind: kind,
                 fileName: fileName,
                 mimeType: mimeType,
-                sizeBytes: Int64(data.count),
+                sizeBytes: fileSize,
                 durationSeconds: duration,
                 fileKey: fileKey,
-                fileSHA256: fileSHA256,
+                fileSHA256: encResult.sha256,
                 chunkSize: initResp.chunk_size
             )
             let payloadData = try JSONEncoder().encode(wire)
-            let cipher = try await ratchetEngine.encrypt(plaintext: payloadData, for: contact.mailboxID)
+            let cipher = try await encryptAndCommit(payloadData, for: contact, me: me, vault: vault)
             let env = RelayEnvelope(
                 msgID: msgID,
                 recipientMailboxID: contact.mailboxID,
                 senderMailboxID: me.identity.mailboxID,
                 messageType: cipher.type,
                 ciphertext: cipher.body,
-                attachmentKey: objectKey
+                attachmentKey: completeResp.object_key,
+                attachmentClaimToken: claimToken
             )
             let ack = try await relayClient.sendEnvelope(env, deliveryToken: contact.deliveryToken)
             try await vault.updateChatMessageState(msgID: msgID, state: .relayAccepted)
-            try await persistRatchetSnapshots()
             statusBanner = "已加密直传 R2 并送达中转（\(completedParts.count) 片 · 序号 #\(ack.inboxSeq)）"
             await refreshFromVault()
         } catch MediaQuotaError.quotaExceeded(let mediaKind, _, let maxAllowed) {
             let label = mediaKind == .video ? "视频" : "非视频文件"
             errorBanner = "\(label)超出上限（最大 \(formatByteSize(maxAllowed))）"
         } catch {
+            if let activeInit, !completedUpload {
+                try? await relayClient.abortMediaUpload(blobID: activeInit.blobID, uploadID: activeInit.uploadID)
+            }
             try? await vault.updateChatMessageState(msgID: msgID, state: .failed)
             errorBanner = "附件发送失败（已仅保存本机）：\(error.localizedDescription)"
             await refreshFromVault()
@@ -317,6 +382,9 @@ public final class AppStore {
     // MARK: - 连接码配对
 
     public func generatePairingCode() async {
+        guard !restoring else { return }
+        activeOperations += 1
+        defer { activeOperations -= 1 }
         guard let me = identitySecrets else { return }
         let dt = IdentityKeyGenerator.generateDeliveryToken()
         let payload = PairingPayload(
@@ -340,6 +408,9 @@ public final class AppStore {
     }
 
     public func claimPairingCode(_ code: String) async {
+        guard !restoring else { return }
+        activeOperations += 1
+        defer { activeOperations -= 1 }
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = PairingCodeParser.extractCode(from: trimmed) ?? trimmed.uppercased()
         guard !normalized.isEmpty, let vault, let me = identitySecrets else { return }
@@ -359,8 +430,7 @@ public final class AppStore {
                 unreadCount: existingUnread
             )
             try await vault.upsertContact(contact)
-            try await ensureRatchetSession(with: contact, me: me)
-            try await persistRatchetSnapshots()
+            await ensurePreKeysPublishedIfNeeded()
 
             // 自动回发加密双向配对回执，使对方无需再手动输入本机连接码
             let replyToken = IdentityKeyGenerator.generateDeliveryToken()
@@ -400,6 +470,9 @@ public final class AppStore {
     // MARK: - 中转节点与实时同步
 
     public func updateServerURL(_ url: String, pinnedCertSHA256: String? = nil) async {
+        guard !restoring else { return }
+        activeOperations += 1
+        defer { activeOperations -= 1 }
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let vault else { return }
         serverURLInput = trimmed
@@ -418,9 +491,13 @@ public final class AppStore {
     }
 
     private func connectAndSyncIfReachable() async {
+        guard !restoring else { return }
+        activeOperations += 1
+        defer { activeOperations -= 1 }
         guard nodeStatus.isReachable, identitySecrets != nil else { return }
         reconnectTask?.cancel()
         reconnectTask = nil
+        await ensurePreKeysPublishedIfNeeded()
         await pullPendingEnvelopes()
         do {
             try await relayClient.connectWebSocket(
@@ -437,12 +514,17 @@ public final class AppStore {
     }
 
     private func pullPendingEnvelopes() async {
+        guard !restoring else { return }
+        activeOperations += 1
+        defer { activeOperations -= 1 }
         guard identitySecrets != nil else { return }
         do {
-            let afterSeq = try await vault?.lastAckedSeq() ?? 0
-            let missed = try await relayClient.pullSince(afterSeq: afterSeq, limit: 50)
-            for env in missed {
-                await handleIncomingEnvelope(env)
+            var cursor = try await vault?.lastAckedSeq() ?? 0
+            while !Task.isCancelled {
+                let page = try await relayClient.pullSince(afterSeq: cursor, limit: 50)
+                for env in page { await handleIncomingEnvelope(env) }
+                guard page.count == 50, let last = page.last, last.inboxSeq > cursor else { break }
+                cursor = last.inboxSeq
             }
         } catch {
             // 拉取异常不阻塞本地使用
@@ -472,10 +554,13 @@ public final class AppStore {
     }
 
     private func handleIncomingEnvelope(_ env: RelayEnvelope) async {
+        guard !restoring else { return }
+        activeOperations += 1
+        defer { activeOperations -= 1 }
         guard let vault, let me = identitySecrets else {
             return
         }
-        guard !inFlightIncomingMsgIDs.contains(env.msgID) else {
+        guard env.recipientMailboxID == me.identity.mailboxID, !inFlightIncomingMsgIDs.contains(env.msgID) else {
             return
         }
         inFlightIncomingMsgIDs.insert(env.msgID)
@@ -499,8 +584,7 @@ public final class AppStore {
                     unreadCount: existingUnread
                 )
                 try await vault.upsertContact(contact)
-                try await ensureRatchetSession(with: contact, me: me)
-                try await persistRatchetSnapshots()
+                await ensurePreKeysPublishedIfNeeded()
                 try await relayClient.ackAndDestroy(inboxSeq: env.inboxSeq, msgID: env.msgID)
                 await refreshFromVault()
                 if activeSheet == .addContact {
@@ -517,44 +601,61 @@ public final class AppStore {
 
         // 已落盘但此前 ACK 失败的重复推送：直接补发 ACK，避免重复推进棘轮
         if await vault.hasMessage(msgID: env.msgID) {
-            try? await relayClient.ackAndDestroy(inboxSeq: env.inboxSeq, msgID: env.msgID)
+            await acknowledgeCommitted(env)
             return
         }
 
-        guard let contact = await vault.contact(mailboxID: env.senderMailboxID) else {
+        guard await vault.contact(mailboxID: env.senderMailboxID) != nil else {
             return
         }
 
-        // 解密前保存棘轮快照，若后续 R2 下载或校验失败则回滚，保障重试可用
-        let preSnapshots = await ratchetEngine.exportSnapshots()
+        // 在独立副本上解密，下载失败只丢弃副本，不回滚其他会话。
         var isDownloadingAttachment = false
+        let fm = FileManager.default
+        let tempCipherURL = fm.temporaryDirectory.appendingPathComponent("easychat-rx-enc-\(UUID().uuidString).bin")
+        let tempPlainURL = fm.temporaryDirectory.appendingPathComponent("easychat-rx-dec-\(UUID().uuidString).bin")
+        defer {
+            try? fm.removeItem(at: tempCipherURL)
+            try? fm.removeItem(at: tempPlainURL)
+        }
         do {
-            try await ensureRatchetSession(with: contact, me: me)
+            let (engine, preState) = try await signalCopy(me, vault)
             let cipher = SignalCiphertext(type: env.messageType, body: env.ciphertext)
-            let plain = try await ratchetEngine.decrypt(ciphertext: cipher, from: env.senderMailboxID)
+            let plain = try await engine.decrypt(ciphertext: cipher, from: env.senderMailboxID)
 
             let content: MessageContent
             if let wire = try? JSONDecoder().decode(WireAttachmentPayload.self, from: plain) {
                 isDownloadingAttachment = true
-                let downloadURL = try await relayClient.presignDownload(blobID: wire.blobID)
-                let encryptedStream = try await relayClient.downloadEncryptedObject(from: downloadURL)
-                let fileCipher = ChunkedFileCipher(chunkSize: Int(wire.chunkSize))
-                let decodedChunks = try fileCipher.decodeStream(encryptedStream)
-                let decryptedData = try fileCipher.decrypt(
-                    chunks: decodedChunks,
-                    fileKey: wire.fileKey,
-                    blobID: wire.blobID
-                )
-                guard Data(SHA256.hash(data: decryptedData)) == wire.fileSHA256 else {
+                // 前置安全性校验：防止异常/恶意载荷诱导下载未绑定对象或超大文件
+                guard wire.chunkSize == EasyChatLimits.chunkSizeBytes,
+                      env.attachmentKey == "tmp/\(wire.blobID)" else {
                     throw ChunkedCipherError.authenticationFailed
                 }
-                let relPath = try await vault.writeEncryptedAttachment(blobID: wire.blobID, data: decryptedData)
+                _ = try validateMediaQuota(kind: wire.kind, sizeBytes: wire.sizeBytes, chunkSize: wire.chunkSize)
+                let maxCipherBytes = expectedCiphertextBytes(plaintextSize: wire.sizeBytes, chunkSize: wire.chunkSize)
+
+                let downloadURL = try await relayClient.presignDownload(blobID: wire.blobID)
+                _ = try await relayClient.downloadEncryptedObject(
+                    from: downloadURL,
+                    to: tempCipherURL,
+                    expectedMaxBytes: maxCipherBytes
+                )
+                let fileCipher = ChunkedFileCipher(chunkSize: Int(wire.chunkSize))
+                let decResult = try fileCipher.decryptFile(
+                    at: tempCipherURL,
+                    to: tempPlainURL,
+                    fileKey: wire.fileKey,
+                    blobID: wire.blobID,
+                    expectedSHA256: wire.fileSHA256,
+                    maxPlaintextBytes: wire.sizeBytes
+                )
+                let relPath = try await vault.writeEncryptedAttachment(blobID: wire.blobID, fromFile: tempPlainURL)
                 let record = AttachmentRecord(
                     blobID: wire.blobID,
                     kind: wire.kind,
                     fileName: wire.fileName,
                     mimeType: wire.mimeType,
-                    sizeBytes: wire.sizeBytes,
+                    sizeBytes: decResult.plaintextSize,
                     localRelativePath: relPath,
                     durationSeconds: wire.durationSeconds
                 )
@@ -573,16 +674,11 @@ public final class AppStore {
                 inboxSeq: env.inboxSeq
             )
             // 严格先本地加密落盘，成功后才向服务端发送 ClientAck 物理销毁密文与 R2 对象
-            try await vault.appendChatMessage(msg, incrementUnread: selectedConversationID != env.senderMailboxID)
-            try await persistRatchetSnapshots()
-            try await relayClient.ackAndDestroy(inboxSeq: env.inboxSeq, msgID: env.msgID)
+            try await commitIncoming(msg, cipher: cipher, plaintext: plain, engine: engine,
+                                     base: preState, me: me, vault: vault)
             incomingRetryAttempt = 0
-            pendingSyncRetryTask?.cancel()
-            pendingSyncRetryTask = nil
             await refreshFromVault()
         } catch {
-            // 任意失败（含 R2 下载/解密/校验失败）均回滚棘轮且绝不发送 ClientAck，并安排退避重试
-            await ratchetEngine.restoreSnapshots(preSnapshots)
             let isFirstAttempt = (incomingRetryAttempt == 0)
             let isFinalFailure = (incomingRetryAttempt >= Self.incomingRetryDelaysSeconds.count)
             schedulePendingSyncRetry()
@@ -591,6 +687,30 @@ public final class AppStore {
                     errorBanner = "从 R2 下载加密附件失败：\(error.localizedDescription)"
                 } else {
                     errorBanner = "接收端到端加密消息失败，将稍后自动重试：\(error.localizedDescription)"
+                }
+            }
+            return
+        }
+        await acknowledgeCommitted(env)
+    }
+
+    // ACK 只重试远端签收；重启后由仍在信箱中的信封触发同一条补签路径。
+    private func acknowledgeCommitted(_ env: RelayEnvelope) async {
+        let id = env.msgID
+        guard ackRetries[id] == nil else { return }
+        do {
+            try await relayClient.ackAndDestroy(inboxSeq: env.inboxSeq, msgID: id)
+        } catch {
+            let seq = env.inboxSeq
+            ackRetries[id] = Task { [weak self] in
+                defer { self?.ackRetries[id] = nil }
+                for delay in Self.incomingRetryDelaysSeconds {
+                    try? await Task.sleep(for: .seconds(delay))
+                    guard !Task.isCancelled, let self else { return }
+                    do {
+                        try await self.relayClient.ackAndDestroy(inboxSeq: seq, msgID: id)
+                        return
+                    } catch { continue }
                 }
             }
         }
@@ -622,17 +742,32 @@ public final class AppStore {
     // MARK: - `.ecbk` 加密备份导出 / 导入
 
     public func exportEncryptedBackup(passphrase: String) async throws -> Data {
-        guard let vault, let payload = await vault.exportBackupPayload() else {
+        guard activeOperations == 0, !restoring else { throw VaultError.operationsInProgress }
+        guard let vault, let payload = await vault.exportBackupPayload(), payload.signalStateData?.isEmpty == false else {
             throw BackupArchiveError.corruptedArchive
         }
         return try EncryptedBackupArchive.seal(payload, passphrase: passphrase)
     }
 
     public func importEncryptedBackup(data: Data, passphrase: String) async throws {
-        guard let vault else { throw BackupArchiveError.corruptedArchive }
+        guard let vault, !restoring, activeOperations == 0 else { throw VaultError.operationsInProgress }
+        restoring = true
+        defer { restoring = false }
         let payload = try EncryptedBackupArchive.open(data, passphrase: passphrase)
+        guard let state = payload.signalStateData, !state.isEmpty else { throw BackupArchiveError.corruptedArchive }
+        _ = try LibSignalSessionAdapter(localMailboxID: payload.identity.identity.mailboxID, persistedState: state)
+        reconnectTask?.cancel()
+        pendingSyncRetryTask?.cancel()
+        pendingSyncRetryTask = nil
+        ackRetries.values.forEach { $0.cancel() }
+        ackRetries.removeAll()
+        await relayClient.disconnectWebSocket()
+        defer { Task { await self.ensureRelayConnected() } }
         try await vault.importBackupPayload(payload)
         identitySecrets = payload.identity
+        selectedConversationID = nil
+        incomingRetryAttempt = 0
+        hasUploadedPreKeys = false
         await relayClient.configure(
             baseURLString: serverURLInput,
             identity: payload.identity,
@@ -667,23 +802,69 @@ public final class AppStore {
 
     // MARK: - 内部辅助
 
-    private func ensureRatchetSession(with contact: ContactRecord, me: LocalIdentitySecrets) async throws {
-        if await ratchetEngine.hasSession(for: contact.mailboxID) {
-            return
-        }
-        try await ratchetEngine.installSession(
-            peerMailboxID: contact.mailboxID,
-            localMailboxID: me.identity.mailboxID,
-            localKeyAgreementPrivateKey: me.keyAgreementPrivateKey,
-            remoteKeyAgreementPublicKey: contact.keyAgreementPublicKey
-        )
+    private func signalCopy(_ me: LocalIdentitySecrets, _ vault: EncryptedVaultStore) async throws -> (LibSignalSessionAdapter, Data) {
+        guard let state = await vault.loadSignalStateData(), !state.isEmpty else { throw SignalEngineError.persistenceCorrupted }
+        return (try LibSignalSessionAdapter(localMailboxID: me.identity.mailboxID, persistedState: state), state)
     }
 
-    private func persistRatchetSnapshots() async throws {
-        guard let vault else { return }
-        let snaps = await ratchetEngine.exportSnapshots()
-        let data = try JSONEncoder().encode(snaps)
-        try await vault.saveRatchetSnapshotsData(data)
+    // 只发送已经落盘的会话所产生的信封。发生并发写入时从最新版本重试。
+    private func encryptAndCommit(_ payload: Data, for contact: ContactRecord, me: LocalIdentitySecrets,
+                                  vault: EncryptedVaultStore) async throws -> SignalCiphertext {
+        for _ in 0..<5 {
+            let (engine, base) = try await signalCopy(me, vault)
+            try await ensureSignalSession(with: contact, engine: engine)
+            let cipher = try await engine.encrypt(plaintext: payload, for: contact.mailboxID)
+            do {
+                try await vault.commitSignalState(engine.exportState(), replacing: base)
+                return cipher
+            } catch VaultError.staleSignalState { continue }
+        }
+        throw VaultError.staleSignalState
+    }
+
+    private func commitIncoming(_ msg: ChatMessage, cipher: SignalCiphertext, plaintext: Data,
+                                engine: LibSignalSessionAdapter, base: Data, me: LocalIdentitySecrets,
+                                vault: EncryptedVaultStore) async throws {
+        var candidate = engine
+        var expected = base
+        for _ in 0..<5 {
+            do {
+                try await vault.commitSignalState(candidate.exportState(), replacing: expected,
+                                                  incoming: msg, incrementUnread: selectedConversationID != msg.conversationID)
+                return
+            } catch VaultError.staleSignalState {
+                // R2 下载期间可能有其他消息提交。只重放本地解密，不重复下载。
+                (candidate, expected) = try await signalCopy(me, vault)
+                guard try await candidate.decrypt(ciphertext: cipher, from: msg.conversationID) == plaintext else {
+                    throw SignalEngineError.decryptionFailed
+                }
+            }
+        }
+        throw VaultError.staleSignalState
+    }
+
+    private func ensurePreKeysPublishedIfNeeded() async {
+        guard !restoring else { return }
+        activeOperations += 1
+        defer { activeOperations -= 1 }
+        guard !hasUploadedPreKeys, let me = identitySecrets, let vault else { return }
+        do {
+            let (engine, base) = try await signalCopy(me, vault)
+            let generated = try await engine.generatePublishedBundle(oneTimeKeyCount: 8)
+            try await vault.commitSignalState(engine.exportState(), replacing: base)
+            try await relayClient.upsertPreKeyBundle(generated.bundle, oneTimePreKeys: generated.oneTimePreKeys)
+            hasUploadedPreKeys = true
+        } catch {
+            // 下次重连时自动重试上传
+        }
+    }
+
+    private func ensureSignalSession(with contact: ContactRecord, engine: LibSignalSessionAdapter) async throws {
+        if await engine.hasSession(for: contact.mailboxID) {
+            return
+        }
+        let remoteBundle = try await relayClient.popPreKeyBundle(mailboxID: contact.mailboxID)
+        try await engine.establishSession(with: remoteBundle)
     }
 
     public func refreshFromVault() async {

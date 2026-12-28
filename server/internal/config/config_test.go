@@ -90,3 +90,36 @@ func TestConfigTLSPairValidation(t *testing.T) {
 		t.Fatalf("expected valid config when both TLS files set, got %v", err)
 	}
 }
+
+func TestConfigSecurityBudgetAndTimeoutValidation(t *testing.T) {
+	cfg := validTestConfig()
+	cfg.UploadTimeout = 49 * time.Hour
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected error when UploadTimeout > MaxTTL")
+	}
+	cfg = validTestConfig()
+	cfg.UnclaimedTimeout = 0
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected error when UnclaimedTimeout == 0")
+	}
+	cfg = validTestConfig()
+	cfg.MaxInFlightUploadsPerMailbox = 0
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected error when MaxInFlightUploadsPerMailbox == 0")
+	}
+	cfg = validTestConfig()
+	cfg.MaxGlobalTempBytes = 0
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected error when MaxGlobalTempBytes == 0")
+	}
+	cfg = validTestConfig()
+	cfg.MediaInitRateLimitPerIPPerMin = 0
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected error when MediaInitRateLimitPerIPPerMin == 0")
+	}
+	cfg = validTestConfig()
+	cfg.MaxPendingChallenges = 0
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected error when MaxPendingChallenges == 0")
+	}
+}

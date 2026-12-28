@@ -2,7 +2,9 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -169,5 +171,113 @@ func TestSQLiteDeliveryTokenAndPreKeyPop(t *testing.T) {
 	b2, err := store.PopPreKeyBundle(ctx, "mb-b")
 	if err != nil || b2.OneTimePreKeyID != nil {
 		t.Fatalf("expected empty otpk on second pop: %+v err=%v", b2, err)
+	}
+}
+
+func TestSQLiteCompositeMsgIDAndKyberPreKeys(t *testing.T) {
+	store, err := OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// 不同信箱使用同一 msg_id 不得互相覆盖或串 seq
+	seqA, dupA, err := store.EnqueueEnvelope(ctx, Envelope{
+		MsgID:              "shared-msg-id",
+		RecipientMailboxID: "mb-a",
+		Ciphertext:         []byte("for-a"),
+		CreatedAtUnix:      now.Unix(),
+		ExpiresAtUnix:      now.Add(time.Hour).Unix(),
+	})
+	if err != nil || dupA {
+		t.Fatalf("enqueue mb-a failed: seq=%d dup=%v err=%v", seqA, dupA, err)
+	}
+	seqB, dupB, err := store.EnqueueEnvelope(ctx, Envelope{
+		MsgID:              "shared-msg-id",
+		RecipientMailboxID: "mb-b",
+		Ciphertext:         []byte("for-b"),
+		CreatedAtUnix:      now.Unix(),
+		ExpiresAtUnix:      now.Add(time.Hour).Unix(),
+	})
+	if err != nil || dupB || seqB == seqA {
+		t.Fatalf("enqueue mb-b must be independent: seqA=%d seqB=%d dup=%v err=%v", seqA, seqB, dupB, err)
+	}
+
+	// Kyber1024 PreKey Bundle 完整存取
+	if err := store.UpsertPreKeyBundle(ctx, PreKeyBundle{
+		MailboxID:         "mb-k",
+		RegistrationID:    777,
+		IdentityPubB64:    "idpub",
+		SignedPreKeyID:    2,
+		SignedPreKeyB64:   "spk",
+		SignedPreKeySig:   "spksig",
+		KyberPreKeyID:     9,
+		KyberPreKeyB64:    "kyber-pub",
+		KyberPreKeySigB64: "kyber-sig",
+	}, nil, now); err != nil {
+		t.Fatalf("upsert kyber bundle: %v", err)
+	}
+	got, err := store.PopPreKeyBundle(ctx, "mb-k")
+	if err != nil {
+		t.Fatalf("pop kyber bundle: %v", err)
+	}
+	if got.RegistrationID != 777 || got.KyberPreKeyID != 9 || got.KyberPreKeyB64 != "kyber-pub" || got.KyberPreKeySigB64 != "kyber-sig" {
+		t.Fatalf("unexpected kyber bundle: %+v", got)
+	}
+}
+
+func TestSQLiteMigratesLegacyCleanupJobsReservedBytes(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	_, err = rawDB.Exec(`
+		CREATE TABLE media_cleanup_jobs (
+			id              INTEGER PRIMARY KEY AUTOINCREMENT,
+			op              TEXT    NOT NULL,
+			object_key      TEXT    NOT NULL,
+			upload_id       TEXT    NOT NULL DEFAULT '',
+			reason          TEXT    NOT NULL DEFAULT '',
+			created_at_unix INTEGER NOT NULL,
+			attempts        INTEGER NOT NULL DEFAULT 0,
+			next_run_unix   INTEGER NOT NULL,
+			last_error      TEXT    NOT NULL DEFAULT ''
+		);
+	`)
+	_ = rawDB.Close()
+	if err != nil {
+		t.Fatalf("seed legacy table: %v", err)
+	}
+
+	store, err := OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("open migrated sqlite: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	now := time.Now().UTC()
+	err = store.ReserveAttachmentLease(context.Background(), AttachmentLease{
+		BlobID:                  "0123456789abcdef0123456789abcdef",
+		ObjectKey:               "tmp/0123456789abcdef0123456789abcdef",
+		OwnerMailbox:            "mb-a",
+		Kind:                    "image",
+		SizeBytes:               1024,
+		ExpectedCiphertextBytes: 1057,
+		PartCount:               1,
+		UploadExpiresAtUnix:     now.Add(time.Hour).Unix(),
+		ExpiresAtUnix:           now.Add(48 * time.Hour).Unix(),
+	}, MediaBudgetLimits{
+		MaxInFlightPerMailbox:     5,
+		MaxDailyBytesPerMailbox:   1024 * 1024,
+		MaxUnackedBytesPerMailbox: 1024 * 1024,
+		MaxGlobalInFlight:         10,
+		MaxGlobalTempBytes:        10 * 1024 * 1024,
+	}, now)
+	if err != nil {
+		t.Fatalf("reserve lease after legacy migration failed: %v", err)
 	}
 }

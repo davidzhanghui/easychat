@@ -339,15 +339,17 @@ public struct BackupArchivePayload: Sendable, Codable, Equatable {
     public let contacts: [ContactRecord]
     public let messages: [ChatMessage]
     public let lastAckedSeq: Int64
+    public let signalStateData: Data?
     public let attachmentDataBase64: [String: String]
 
     public init(
-        schemaVersion: Int = 1,
+        schemaVersion: Int = 2,
         exportedAt: Date = Date(),
         identity: LocalIdentitySecrets,
         contacts: [ContactRecord],
         messages: [ChatMessage],
         lastAckedSeq: Int64,
+        signalStateData: Data? = nil,
         attachmentDataBase64: [String: String] = [:]
     ) {
         self.schemaVersion = schemaVersion
@@ -356,6 +358,7 @@ public struct BackupArchivePayload: Sendable, Codable, Equatable {
         self.contacts = contacts
         self.messages = messages
         self.lastAckedSeq = lastAckedSeq
+        self.signalStateData = signalStateData
         self.attachmentDataBase64 = attachmentDataBase64
     }
 }

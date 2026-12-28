@@ -46,3 +46,51 @@ func TestValidateMediaQuota(t *testing.T) {
 		})
 	}
 }
+
+func TestExpectedCiphertextSizeBoundaries(t *testing.T) {
+	const chunk = int64(10 * 1024 * 1024)
+	cases := []struct {
+		name          string
+		plaintext     int64
+		wantParts     int
+		wantTotal     int64
+		wantLastSlice int64
+	}{
+		{"1 byte", 1, 1, 34, 34},
+		{"10MiB-1", chunk - 1, 1, chunk - 1 + 33, chunk - 1 + 33},
+		{"10MiB exact", chunk, 1, chunk + 33, chunk + 33},
+		{"10MiB+1", chunk + 1, 2, chunk + 1 + 66, 1 + 66},
+		{"50MiB non-video max", 50 * 1024 * 1024, 5, 52428965, chunk + 5*33},
+		{"200MiB video max", 200 * 1024 * 1024, 20, 209715860, chunk + 20*33},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parts, total, sizes, err := ExpectedCiphertextSize(tc.plaintext, chunk)
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if parts != tc.wantParts {
+				t.Fatalf("parts: got %d want %d", parts, tc.wantParts)
+			}
+			if total != tc.wantTotal {
+				t.Fatalf("total: got %d want %d", total, tc.wantTotal)
+			}
+			if len(sizes) != tc.wantParts {
+				t.Fatalf("len(sizes): got %d want %d", len(sizes), tc.wantParts)
+			}
+			var sum int64
+			for i, s := range sizes {
+				sum += s
+				if i < len(sizes)-1 && s != chunk {
+					t.Fatalf("non-last part %d size=%d want=%d", i+1, s, chunk)
+				}
+			}
+			if sum != tc.wantTotal {
+				t.Fatalf("sum(sizes)=%d want=%d", sum, tc.wantTotal)
+			}
+			if sizes[len(sizes)-1] != tc.wantLastSlice {
+				t.Fatalf("last slice=%d want=%d", sizes[len(sizes)-1], tc.wantLastSlice)
+			}
+		})
+	}
+}

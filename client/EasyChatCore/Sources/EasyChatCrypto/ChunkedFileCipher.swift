@@ -9,6 +9,8 @@ public enum ChunkedCipherError: Error, Sendable, Equatable {
     case missingFinalChunk
     case unexpectedTrailingChunk
     case authenticationFailed
+    case sizeLimitExceeded
+    case fileIOFailed
 }
 
 public struct EncryptedChunk: Sendable, Equatable {
@@ -20,6 +22,42 @@ public struct EncryptedChunk: Sendable, Equatable {
         self.index = index
         self.isFinal = isFinal
         self.combined = combined
+    }
+}
+
+public struct StreamingEncryptResult: Sendable, Equatable {
+    public let plaintextSize: Int64
+    public let ciphertextSize: Int64
+    public let sha256: Data
+    public let chunkCount: Int
+
+    public init(plaintextSize: Int64, ciphertextSize: Int64, sha256: Data, chunkCount: Int) {
+        self.plaintextSize = plaintextSize
+        self.ciphertextSize = ciphertextSize
+        self.sha256 = sha256
+        self.chunkCount = chunkCount
+    }
+}
+
+public struct StreamingDecryptResult: Sendable, Equatable {
+    public let plaintextSize: Int64
+    public let sha256: Data
+
+    public init(plaintextSize: Int64, sha256: Data) {
+        self.plaintextSize = plaintextSize
+        self.sha256 = sha256
+    }
+}
+
+public struct StreamByteRange: Sendable, Equatable {
+    public let partNumber: Int
+    public let offset: UInt64
+    public let length: Int
+
+    public init(partNumber: Int, offset: UInt64, length: Int) {
+        self.partNumber = partNumber
+        self.offset = offset
+        self.length = length
     }
 }
 
@@ -36,6 +74,191 @@ public struct ChunkedFileCipher: Sendable {
     public static func generateFileKey() -> Data {
         let key = SymmetricKey(size: .bits256)
         return key.withUnsafeBytes { Data($0) }
+    }
+
+    /// 按当前密文流协议计算每个 R2 分片在密文临时文件中的字节偏移与长度。
+    public func expectedPartByteRanges(totalCiphertextSize: Int64, partCount: Int) -> [StreamByteRange] {
+        guard totalCiphertextSize > 0, partCount > 0 else { return [] }
+        if partCount == 1 {
+            return [StreamByteRange(partNumber: 1, offset: 0, length: Int(totalCiphertextSize))]
+        }
+        var ranges: [StreamByteRange] = []
+        ranges.reserveCapacity(partCount)
+        let chunk64 = Int64(chunkSize)
+        for i in 0..<partCount {
+            let start = Int64(i) * chunk64
+            guard start < totalCiphertextSize else { break }
+            let end: Int64 = (i == partCount - 1) ? totalCiphertextSize : min(start + chunk64, totalCiphertextSize)
+            ranges.append(StreamByteRange(partNumber: i + 1, offset: UInt64(start), length: Int(end - start)))
+        }
+        return ranges
+    }
+
+    /// 基于文件句柄的流式分片加密：内存峰值有界为单个分片（10 MiB），同步增量计算明文 SHA-256。
+    public func encryptFile(at inputURL: URL, to outputURL: URL, fileKey: Data, blobID: String) throws -> StreamingEncryptResult {
+        guard !blobID.isEmpty else { throw ChunkedCipherError.emptyBlobID }
+        guard fileKey.count == 32 else { throw ChunkedCipherError.invalidKeySize }
+
+        let fm = FileManager.default
+        if fm.fileExists(atPath: outputURL.path) {
+            try? fm.removeItem(at: outputURL)
+        }
+        guard fm.createFile(atPath: outputURL.path, contents: nil) else {
+            throw ChunkedCipherError.fileIOFailed
+        }
+
+        do {
+            let inHandle = try FileHandle(forReadingFrom: inputURL)
+            defer { try? inHandle.close() }
+            let outHandle = try FileHandle(forWritingTo: outputURL)
+            defer { try? outHandle.close() }
+
+            let key = SymmetricKey(data: fileKey)
+            var hasher = SHA256()
+            var totalPlain: Int64 = 0
+            var totalCipher: Int64 = 0
+            var index = 0
+
+            let currentData = try Self.readExact(from: inHandle, maxBytes: chunkSize)
+            if currentData.isEmpty {
+                let chunk = try sealChunk(Data(), key: key, blobID: blobID, index: 0, isFinal: true)
+                let header = Self.encodeChunkHeader(combinedCount: chunk.combined.count, isFinal: true)
+                try outHandle.write(contentsOf: header)
+                try outHandle.write(contentsOf: chunk.combined)
+                let digest = Data(hasher.finalize())
+                return StreamingEncryptResult(
+                    plaintextSize: 0,
+                    ciphertextSize: Int64(header.count + chunk.combined.count),
+                    sha256: digest,
+                    chunkCount: 1
+                )
+            }
+
+            var buffered = currentData
+            while true {
+                let next = try Self.readExact(from: inHandle, maxBytes: chunkSize)
+                let isFinal = next.isEmpty
+                let plainSlice = buffered
+                let currentIndex = index
+                try autoreleasepool {
+                    hasher.update(data: plainSlice)
+                    totalPlain += Int64(plainSlice.count)
+                    let chunk = try sealChunk(plainSlice, key: key, blobID: blobID, index: currentIndex, isFinal: isFinal)
+                    let header = Self.encodeChunkHeader(combinedCount: chunk.combined.count, isFinal: isFinal)
+                    try outHandle.write(contentsOf: header)
+                    try outHandle.write(contentsOf: chunk.combined)
+                    totalCipher += Int64(header.count + chunk.combined.count)
+                }
+                index += 1
+                if isFinal {
+                    break
+                }
+                buffered = next
+            }
+
+            let digest = Data(hasher.finalize())
+            return StreamingEncryptResult(
+                plaintextSize: totalPlain,
+                ciphertextSize: totalCipher,
+                sha256: digest,
+                chunkCount: index
+            )
+        } catch let err as ChunkedCipherError {
+            try? fm.removeItem(at: outputURL)
+            throw err
+        } catch {
+            try? fm.removeItem(at: outputURL)
+            throw error
+        }
+    }
+
+    /// 基于文件句柄的流式校验与解密：逐块验证长度、顺序、isFinal、无尾部残留与明文 SHA-256。
+    public func decryptFile(
+        at inputURL: URL,
+        to outputURL: URL,
+        fileKey: Data,
+        blobID: String,
+        expectedSHA256: Data? = nil,
+        maxPlaintextBytes: Int64? = nil
+    ) throws -> StreamingDecryptResult {
+        guard !blobID.isEmpty else { throw ChunkedCipherError.emptyBlobID }
+        guard fileKey.count == 32 else { throw ChunkedCipherError.invalidKeySize }
+
+        let fm = FileManager.default
+        if fm.fileExists(atPath: outputURL.path) {
+            try? fm.removeItem(at: outputURL)
+        }
+        guard fm.createFile(atPath: outputURL.path, contents: nil) else {
+            throw ChunkedCipherError.fileIOFailed
+        }
+
+        do {
+            let inHandle = try FileHandle(forReadingFrom: inputURL)
+            defer { try? inHandle.close() }
+            let outHandle = try FileHandle(forWritingTo: outputURL)
+            defer { try? outHandle.close() }
+
+            let key = SymmetricKey(data: fileKey)
+            var hasher = SHA256()
+            var totalPlain: Int64 = 0
+            var index = 0
+            var sawFinal = false
+            // 单个 AES-GCM 密文块最大长度 = chunkSize + 12B nonce + 16B tag
+            let maxCombinedLen = chunkSize + 28
+
+            while true {
+                let header = try Self.readExact(from: inHandle, maxBytes: 5)
+                if header.isEmpty {
+                    break
+                }
+                if sawFinal {
+                    throw ChunkedCipherError.unexpectedTrailingChunk
+                }
+                guard header.count == 5 else {
+                    throw ChunkedCipherError.authenticationFailed
+                }
+                let len = Self.readUInt32BE(header, offset: 0)
+                let isFinalByte = header[header.startIndex + 4]
+                guard (isFinalByte == 0 || isFinalByte == 1), len >= 28, len <= maxCombinedLen else {
+                    throw ChunkedCipherError.authenticationFailed
+                }
+                let combined = try Self.readExact(from: inHandle, maxBytes: len)
+                guard combined.count == len else {
+                    throw ChunkedCipherError.authenticationFailed
+                }
+                let isFinal = (isFinalByte == 1)
+                let chunkIndex = index
+                try autoreleasepool {
+                    let chunk = EncryptedChunk(index: chunkIndex, isFinal: isFinal, combined: combined)
+                    let plaintext = try openChunk(chunk, key: key, blobID: blobID)
+                    if let limit = maxPlaintextBytes, totalPlain + Int64(plaintext.count) > limit {
+                        throw ChunkedCipherError.sizeLimitExceeded
+                    }
+                    hasher.update(data: plaintext)
+                    try outHandle.write(contentsOf: plaintext)
+                    totalPlain += Int64(plaintext.count)
+                }
+                if isFinal {
+                    sawFinal = true
+                }
+                index += 1
+            }
+
+            guard sawFinal else {
+                throw ChunkedCipherError.missingFinalChunk
+            }
+            let digest = Data(hasher.finalize())
+            if let expectedSHA256, digest != expectedSHA256 {
+                throw ChunkedCipherError.authenticationFailed
+            }
+            return StreamingDecryptResult(plaintextSize: totalPlain, sha256: digest)
+        } catch let err as ChunkedCipherError {
+            try? fm.removeItem(at: outputURL)
+            throw err
+        } catch {
+            try? fm.removeItem(at: outputURL)
+            throw error
+        }
     }
 
     public func encrypt(data plaintext: Data, fileKey: Data, blobID: String) throws -> [EncryptedChunk] {
@@ -98,39 +321,41 @@ public struct ChunkedFileCipher: Sendable {
     public func encodeStream(_ chunks: [EncryptedChunk]) -> Data {
         var out = Data()
         for chunk in chunks {
-            var len = UInt32(chunk.combined.count).bigEndian
-            withUnsafeBytes(of: &len) { out.append(contentsOf: $0) }
-            out.append(chunk.isFinal ? 1 : 0)
+            out.append(Self.encodeChunkHeader(combinedCount: chunk.combined.count, isFinal: chunk.isFinal))
             out.append(chunk.combined)
         }
         return out
     }
 
-    /// 从长度前缀字节流逆向拆解密文切片，校验长度与末尾完整度。
+    /// 从长度前缀字节流逆向拆解密文切片，直接按 Data 切片读取（避免整块 Array<UInt8> 拷贝）。
     public func decodeStream(_ data: Data) throws -> [EncryptedChunk] {
         var chunks: [EncryptedChunk] = []
         var offset = 0
         var index = 0
-        let bytes = Array(data)
+        let total = data.count
+        let start = data.startIndex
+        let maxCombinedLen = chunkSize + 28
 
-        while offset < bytes.count {
-            guard offset + 5 <= bytes.count else {
+        while offset < total {
+            guard offset + 5 <= total else {
                 throw ChunkedCipherError.authenticationFailed
             }
+            let headerStart = start + offset
             let len =
-                (Int(bytes[offset]) << 24) |
-                (Int(bytes[offset + 1]) << 16) |
-                (Int(bytes[offset + 2]) << 8) |
-                Int(bytes[offset + 3])
-            let isFinalByte = bytes[offset + 4]
-            guard isFinalByte == 0 || isFinalByte == 1, len >= 0 else {
+                (Int(data[headerStart]) << 24) |
+                (Int(data[headerStart + 1]) << 16) |
+                (Int(data[headerStart + 2]) << 8) |
+                Int(data[headerStart + 3])
+            let isFinalByte = data[headerStart + 4]
+            guard isFinalByte == 0 || isFinalByte == 1, len >= 0, len <= maxCombinedLen else {
                 throw ChunkedCipherError.authenticationFailed
             }
             offset += 5
-            guard offset + len <= bytes.count else {
+            guard offset + len <= total else {
                 throw ChunkedCipherError.authenticationFailed
             }
-            let combined = Data(bytes[offset..<(offset + len)])
+            let payloadStart = start + offset
+            let combined = data.subdata(in: payloadStart..<(payloadStart + len))
             offset += len
             chunks.append(EncryptedChunk(index: index, isFinal: isFinalByte == 1, combined: combined))
             index += 1
@@ -142,9 +367,6 @@ public struct ChunkedFileCipher: Sendable {
     }
 
     /// 将 `encodeStream(_:)` 生成的字节流按 R2 Multipart 分片数无损切分。
-    /// - `partCount <= 1` 时直接返回整段字节流；
-    /// - `partCount > 1` 时前 `partCount - 1` 片各取 `chunkSize`（满足 S3/R2 非末片 >= 5 MiB），
-    ///   最后一片吸收剩余全部字节（含每片 33 字节 header/nonce/GCM tag 开销），避免末尾截断。
     public func sliceEncodedStream(_ streamData: Data, partCount: Int) -> [Data] {
         guard partCount > 1 else {
             return [streamData]
@@ -204,5 +426,32 @@ public struct ChunkedFileCipher: Sendable {
 
     private func makeAAD(blobID: String, index: Int, isFinal: Bool) -> Data {
         Data("easychat-chunk-aad-v1|\(blobID)|\(index)|\(isFinal ? 1 : 0)".utf8)
+    }
+
+    private static func encodeChunkHeader(combinedCount: Int, isFinal: Bool) -> Data {
+        var header = Data(capacity: 5)
+        var len = UInt32(combinedCount).bigEndian
+        withUnsafeBytes(of: &len) { header.append(contentsOf: $0) }
+        header.append(isFinal ? 1 : 0)
+        return header
+    }
+
+    private static func readUInt32BE(_ data: Data, offset: Int) -> Int {
+        let i = data.startIndex + offset
+        return (Int(data[i]) << 24) |
+            (Int(data[i + 1]) << 16) |
+            (Int(data[i + 2]) << 8) |
+            Int(data[i + 3])
+    }
+
+    private static func readExact(from handle: FileHandle, maxBytes: Int) throws -> Data {
+        var collected = Data()
+        while collected.count < maxBytes {
+            guard let chunk = try handle.read(upToCount: maxBytes - collected.count), !chunk.isEmpty else {
+                break
+            }
+            collected.append(chunk)
+        }
+        return collected
     }
 }

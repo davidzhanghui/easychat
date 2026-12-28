@@ -42,6 +42,13 @@ public struct MediaInitResponse: Sendable, Codable, Equatable {
     public struct PartURL: Sendable, Codable, Equatable {
         public let part_number: Int
         public let url: String
+        public let content_length: Int64?
+
+        public init(part_number: Int, url: String, content_length: Int64? = nil) {
+            self.part_number = part_number
+            self.url = url
+            self.content_length = content_length
+        }
     }
 
     public let blob_id: String
@@ -49,8 +56,17 @@ public struct MediaInitResponse: Sendable, Codable, Equatable {
     public let object_key: String
     public let chunk_size: Int64
     public let part_count: Int
+    public let expected_ciphertext_bytes: Int64?
     public let part_urls: [PartURL]
     public let expires_at: Int64
+}
+
+public struct MediaCompleteResponse: Sendable, Codable, Equatable {
+    public let blob_id: String
+    public let object_key: String
+    public let completed: Bool
+    public let claim_token: String?
+    public let expires_at: Int64?
 }
 
 public struct MediaCompletedPart: Sendable, Codable, Equatable {
@@ -133,9 +149,51 @@ public actor URLSessionRelayClient: RelayTransportClient {
         return (session, delegate)
     }
 
+    /// 校验中转节点 URL 传输安全策略：
+    /// - `https` / `wss`：允许（公网裸 IP 自签名由 `PinnedTLSSessionDelegate` 做 SHA-256 证书固定）。
+    /// - `http` / `ws`：仅允许本机/RFC1918 局域网与 `.local` 调试地址，禁止向公网发起明文请求。
+    public static func isAllowedRelayURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return false
+        }
+        switch scheme {
+        case "https", "wss":
+            return true
+        case "http", "ws":
+            return isLocalOrPrivateHost(host)
+        default:
+            return false
+        }
+    }
+
+    private static func isLocalOrPrivateHost(_ host: String) -> Bool {
+        let stripped = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if stripped == "localhost" || stripped == "127.0.0.1" || stripped == "::1" || stripped.hasSuffix(".local") {
+            return true
+        }
+        let octets = stripped.split(separator: ".").compactMap { Int($0) }
+        guard octets.count == 4, octets.allSatisfy({ (0...255).contains($0) }) else {
+            return false
+        }
+        let a = octets[0], b = octets[1]
+        if a == 10 || a == 127 { return true }
+        if a == 192 && b == 168 { return true }
+        if a == 172 && (16...31).contains(b) { return true }
+        return false
+    }
+
     public func checkHealth() async -> RelayNodeStatus {
         guard let url = URL(string: baseURLString + "/healthz") else {
             return RelayNodeStatus(serverURL: baseURLString, isReachable: false, lastError: "中转地址格式无效")
+        }
+        guard Self.isAllowedRelayURL(url) else {
+            return RelayNodeStatus(
+                serverURL: baseURLString,
+                isReachable: false,
+                lastError: "公网中转节点必须使用 HTTPS，禁止明文 HTTP"
+            )
         }
         pinnedDelegate?.clearRejectionReason()
         let start = Date()
@@ -266,6 +324,84 @@ public actor URLSessionRelayClient: RelayTransportClient {
         return resp.token_hash
     }
 
+    // MARK: - Signal PQXDH PreKey Bundles（含 Kyber1024）
+
+    public func upsertPreKeyBundle(
+        _ bundle: SignalPreKeyBundle,
+        oneTimePreKeys: [(id: Int64, publicKey: Data)]
+    ) async throws {
+        struct OTPK: Encodable {
+            let id: Int64
+            let public_key: String
+        }
+        struct Req: Encodable {
+            let registration_id: UInt32
+            let identity_pub: String
+            let signed_prekey_id: Int64
+            let signed_prekey: String
+            let signed_prekey_sig: String
+            let one_time_prekeys: [OTPK]
+            let kyber_prekey_id: UInt32
+            let kyber_prekey: String
+            let kyber_prekey_sig: String
+        }
+        struct Resp: Decodable { let ok: Bool }
+        let req = Req(
+            registration_id: bundle.registrationID,
+            identity_pub: bundle.identityPublicKey.base64EncodedString(),
+            signed_prekey_id: bundle.signedPreKeyID,
+            signed_prekey: bundle.signedPreKey.base64EncodedString(),
+            signed_prekey_sig: bundle.signedPreKeySignature.base64EncodedString(),
+            one_time_prekeys: oneTimePreKeys.map { OTPK(id: $0.id, public_key: $0.publicKey.base64EncodedString()) },
+            kyber_prekey_id: bundle.kyberPreKeyID ?? 0,
+            kyber_prekey: bundle.kyberPreKey?.base64EncodedString() ?? "",
+            kyber_prekey_sig: bundle.kyberPreKeySignature?.base64EncodedString() ?? ""
+        )
+        let _: Resp = try await requestJSON(method: "POST", path: "/v1/prekeys", body: req)
+    }
+
+    public func popPreKeyBundle(mailboxID: String) async throws -> SignalPreKeyBundle {
+        struct Resp: Decodable {
+            let mailbox_id: String
+            let registration_id: UInt32?
+            let identity_pub: String
+            let signed_prekey_id: Int64
+            let signed_prekey: String
+            let signed_prekey_sig: String
+            let one_time_prekey_id: Int64?
+            let one_time_prekey: String?
+            let kyber_prekey_id: UInt32?
+            let kyber_prekey: String?
+            let kyber_prekey_sig: String?
+        }
+        let resp: Resp = try await requestJSON(
+            method: "GET",
+            path: "/v1/prekeys/\(mailboxID)",
+            body: Optional<String>.none
+        )
+        guard let idPub = Data(base64Encoded: resp.identity_pub),
+              let spk = Data(base64Encoded: resp.signed_prekey),
+              let spkSig = Data(base64Encoded: resp.signed_prekey_sig) else {
+            throw RelayClientError.decodingFailed
+        }
+        let otpk = resp.one_time_prekey.flatMap { $0.isEmpty ? nil : Data(base64Encoded: $0) }
+        let kyber = resp.kyber_prekey.flatMap { $0.isEmpty ? nil : Data(base64Encoded: $0) }
+        let kyberSig = resp.kyber_prekey_sig.flatMap { $0.isEmpty ? nil : Data(base64Encoded: $0) }
+        return SignalPreKeyBundle(
+            mailboxID: resp.mailbox_id,
+            registrationID: resp.registration_id ?? 1,
+            identityPublicKey: idPub,
+            signedPreKeyID: resp.signed_prekey_id,
+            signedPreKey: spk,
+            signedPreKeySignature: spkSig,
+            oneTimePreKeyID: resp.one_time_prekey_id,
+            oneTimePreKey: otpk,
+            kyberPreKeyID: resp.kyber_prekey_id,
+            kyberPreKey: kyber,
+            kyberPreKeySignature: kyberSig
+        )
+    }
+
     // MARK: - RelayTransportClient
 
     public func sendEnvelope(_ envelope: RelayEnvelope, deliveryToken: String) async throws -> RelayAckResult {
@@ -277,6 +413,7 @@ public actor URLSessionRelayClient: RelayTransportClient {
             let message_type: Int
             let ciphertext: String
             let attachment_key: String
+            let attachment_claim_token: String
         }
         struct Resp: Decodable {
             let msg_id: String
@@ -293,7 +430,8 @@ public actor URLSessionRelayClient: RelayTransportClient {
                 delivery_token: deliveryToken,
                 message_type: envelope.messageType.rawValue,
                 ciphertext: envelope.ciphertext.base64EncodedString(),
-                attachment_key: envelope.attachmentKey ?? ""
+                attachment_key: envelope.attachmentKey ?? "",
+                attachment_claim_token: envelope.attachmentClaimToken ?? ""
             ),
             authenticated: false
         )
@@ -451,10 +589,11 @@ public actor URLSessionRelayClient: RelayTransportClient {
     }
 
     public func uploadEncryptedPart(urlString: String, data: Data, partNumber: Int) async throws -> MediaCompletedPart {
-        guard let url = URL(string: urlString) else {
+        guard let url = URL(string: urlString), url.scheme?.lowercased() == "https" else {
             throw RelayClientError.invalidURL
         }
         var req = makeR2Request(url: url, method: "PUT", timeout: 120)
+        req.setValue("\(data.count)", forHTTPHeaderField: "Content-Length")
         req.httpBody = data
         // 使用系统公网 CA 信任链直传 Cloudflare R2，不套用 VPS 自签名 Pin
         let (_, http) = try await performR2DataWithRetry(req)
@@ -464,6 +603,84 @@ public actor URLSessionRelayClient: RelayTransportClient {
         let rawETag = http.value(forHTTPHeaderField: "ETag") ?? ""
         let etag = rawETag.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
         return MediaCompletedPart(partNumber: partNumber, etag: etag)
+    }
+
+    /// 流式分片直传 R2：仅提取当前分片字节区间至临时文件并通过 `upload(for:fromFile:)` 上传，完成后自动删除临时分片。
+    public func uploadEncryptedPart(
+        urlString: String,
+        fileURL: URL,
+        offset: UInt64,
+        length: Int,
+        partNumber: Int
+    ) async throws -> MediaCompletedPart {
+        guard let url = URL(string: urlString), url.scheme?.lowercased() == "https", length > 0 else {
+            throw RelayClientError.invalidURL
+        }
+        let fm = FileManager.default
+        let partFileURL = fm.temporaryDirectory.appendingPathComponent("easychat-part-\(UUID().uuidString).bin")
+        defer { try? fm.removeItem(at: partFileURL) }
+        try Self.copyByteRange(from: fileURL, offset: offset, length: length, to: partFileURL)
+
+        var req = makeR2Request(url: url, method: "PUT", timeout: 180)
+        req.setValue("\(length)", forHTTPHeaderField: "Content-Length")
+        let http = try await performR2UploadWithRetry(req, fromFile: partFileURL)
+        guard (200..<300).contains(http.statusCode) else {
+            throw RelayClientError.httpStatus(http.statusCode, "R2 part \(partNumber) upload failed")
+        }
+        let rawETag = http.value(forHTTPHeaderField: "ETag") ?? ""
+        let etag = rawETag.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+        return MediaCompletedPart(partNumber: partNumber, etag: etag)
+    }
+
+    private func performR2UploadWithRetry(_ request: URLRequest, fromFile fileURL: URL, maxAttempts: Int = 3) async throws -> HTTPURLResponse {
+        let attempts = max(1, maxAttempts)
+        var lastError: Error?
+        for attempt in 1...attempts {
+            do {
+                let (_, resp) = try await r2Session.upload(for: request, fromFile: fileURL)
+                guard let http = resp as? HTTPURLResponse else {
+                    throw RelayClientError.httpStatus(0, "invalid R2 response")
+                }
+                if Self.isRetryableHTTPStatus(http.statusCode), attempt < attempts {
+                    let delaySeconds = UInt64(1 << (attempt - 1))
+                    try? await Task.sleep(nanoseconds: delaySeconds * 1_000_000_000)
+                    continue
+                }
+                return http
+            } catch {
+                lastError = error
+                if Self.isRetryableTransportError(error), attempt < attempts {
+                    let delaySeconds = UInt64(1 << (attempt - 1))
+                    try? await Task.sleep(nanoseconds: delaySeconds * 1_000_000_000)
+                    continue
+                }
+                throw error
+            }
+        }
+        throw lastError ?? RelayClientError.httpStatus(0, "R2 upload failed")
+    }
+
+    private static func copyByteRange(from sourceURL: URL, offset: UInt64, length: Int, to destinationURL: URL) throws {
+        let fm = FileManager.default
+        guard fm.createFile(atPath: destinationURL.path, contents: nil) else {
+            throw RelayClientError.mediaPartUploadFailed(0)
+        }
+        let inHandle = try FileHandle(forReadingFrom: sourceURL)
+        defer { try? inHandle.close() }
+        let outHandle = try FileHandle(forWritingTo: destinationURL)
+        defer { try? outHandle.close() }
+        try inHandle.seek(toOffset: offset)
+
+        let bufferSize = 1024 * 1024
+        var remaining = length
+        while remaining > 0 {
+            let toRead = min(bufferSize, remaining)
+            guard let chunk = try inHandle.read(upToCount: toRead), !chunk.isEmpty else {
+                throw RelayClientError.mediaPartUploadFailed(0)
+            }
+            try outHandle.write(contentsOf: chunk)
+            remaining -= chunk.count
+        }
     }
 
     public func presignDownload(blobID: String) async throws -> String {
@@ -476,11 +693,110 @@ public actor URLSessionRelayClient: RelayTransportClient {
         return resp.download_url
     }
 
+    /// 流式 Range 分段下载密文至本地临时文件，严格限制最大写入字节数，失败或取消自动删临时文件。
+    public func downloadEncryptedObject(
+        from urlString: String,
+        to destinationURL: URL,
+        expectedMaxBytes: Int64,
+        rangeChunkSize: Int = 8 * 1024 * 1024
+    ) async throws -> Int64 {
+        guard let url = URL(string: urlString), url.scheme?.lowercased() == "https", expectedMaxBytes > 0 else {
+            throw RelayClientError.invalidURL
+        }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destinationURL.path) {
+            try? fm.removeItem(at: destinationURL)
+        }
+        guard fm.createFile(atPath: destinationURL.path, contents: nil) else {
+            throw RelayClientError.httpStatus(0, "cannot create temp download file")
+        }
+
+        do {
+            let chunkSize = max(1, rangeChunkSize)
+            let outHandle = try FileHandle(forWritingTo: destinationURL)
+            defer { try? outHandle.close() }
+
+            var firstReq = makeR2Request(url: url, method: "GET", timeout: 120)
+            firstReq.setValue("bytes=0-\(chunkSize - 1)", forHTTPHeaderField: "Range")
+            let (firstData, firstHTTP) = try await performR2DataWithRetry(firstReq)
+
+            if firstHTTP.statusCode == 200 {
+                guard Int64(firstData.count) <= expectedMaxBytes else {
+                    throw RelayClientError.httpStatus(413, "downloaded object exceeds expected size")
+                }
+                try outHandle.write(contentsOf: firstData)
+                return Int64(firstData.count)
+            }
+            if firstHTTP.statusCode == 416 {
+                let fullReq = makeR2Request(url: url, method: "GET", timeout: 120)
+                let (fullData, fullHTTP) = try await performR2DataWithRetry(fullReq)
+                guard (200..<300).contains(fullHTTP.statusCode), Int64(fullData.count) <= expectedMaxBytes else {
+                    throw RelayClientError.httpStatus(fullHTTP.statusCode, "R2 download failed or exceeded limit")
+                }
+                try outHandle.write(contentsOf: fullData)
+                return Int64(fullData.count)
+            }
+            guard firstHTTP.statusCode == 206 else {
+                throw RelayClientError.httpStatus(firstHTTP.statusCode, "R2 download failed")
+            }
+
+            guard let range = Self.parseContentRange(firstHTTP.value(forHTTPHeaderField: "Content-Range")) else {
+                guard Int64(firstData.count) <= expectedMaxBytes else {
+                    throw RelayClientError.httpStatus(413, "downloaded object exceeds expected size")
+                }
+                try outHandle.write(contentsOf: firstData)
+                return Int64(firstData.count)
+            }
+            guard Int64(range.total) <= expectedMaxBytes else {
+                throw RelayClientError.httpStatus(413, "remote object exceeds expected size")
+            }
+            try outHandle.write(contentsOf: firstData)
+            var written = Int64(firstData.count)
+            var offset = range.start + firstData.count
+
+            while offset < range.total {
+                try Task.checkCancellation()
+                let nextEnd = min(offset + chunkSize - 1, range.total - 1)
+                var partReq = makeR2Request(url: url, method: "GET", timeout: 120)
+                partReq.setValue("bytes=\(offset)-\(nextEnd)", forHTTPHeaderField: "Range")
+                let (partData, partHTTP) = try await performR2DataWithRetry(partReq)
+                guard partHTTP.statusCode == 206 || partHTTP.statusCode == 200 else {
+                    throw RelayClientError.httpStatus(partHTTP.statusCode, "R2 range download failed at offset \(offset)")
+                }
+                if partHTTP.statusCode == 200 {
+                    guard Int64(partData.count) <= expectedMaxBytes else {
+                        throw RelayClientError.httpStatus(413, "downloaded object exceeds expected size")
+                    }
+                    try outHandle.truncate(atOffset: 0)
+                    try outHandle.seek(toOffset: 0)
+                    try outHandle.write(contentsOf: partData)
+                    return Int64(partData.count)
+                }
+                guard !partData.isEmpty else {
+                    throw RelayClientError.httpStatus(206, "R2 range download returned empty body at offset \(offset)")
+                }
+                written += Int64(partData.count)
+                guard written <= expectedMaxBytes else {
+                    throw RelayClientError.httpStatus(413, "downloaded object exceeds expected size")
+                }
+                try outHandle.write(contentsOf: partData)
+                offset += partData.count
+            }
+            guard written == Int64(range.total) else {
+                throw RelayClientError.httpStatus(206, "R2 download length mismatch (\(written)/\(range.total))")
+            }
+            return written
+        } catch {
+            try? fm.removeItem(at: destinationURL)
+            throw error
+        }
+    }
+
     public func downloadEncryptedObject(
         from urlString: String,
         rangeChunkSize: Int = 8 * 1024 * 1024
     ) async throws -> Data {
-        guard let url = URL(string: urlString) else {
+        guard let url = URL(string: urlString), url.scheme?.lowercased() == "https" else {
             throw RelayClientError.invalidURL
         }
         let chunkSize = max(1, rangeChunkSize)
@@ -539,19 +855,53 @@ public actor URLSessionRelayClient: RelayTransportClient {
         return combined
     }
 
-    public func completeMediaUpload(blobID: String, uploadID: String, parts: [MediaCompletedPart]) async throws -> String {
+    public func completeMediaUpload(blobID: String, uploadID: String, parts: [MediaCompletedPart]) async throws -> MediaCompleteResponse {
         struct Req: Encodable {
             let blob_id: String
             let upload_id: String
             let parts: [MediaCompletedPart]
+            let recover_claim: Bool
         }
-        struct Resp: Decodable { let object_key: String }
-        let resp: Resp = try await requestJSON(
+        // 仅重试合并；响应丢失时请求轮换尚未绑定的凭证，不重新上传分片。
+        let delays = [500, 1500, 4000, 8000]
+        for attempt in 0...delays.count {
+            try Task.checkCancellation()
+            do {
+                let response: MediaCompleteResponse = try await requestJSON(
+                    method: "POST", path: "/v1/media/complete",
+                    body: Req(blob_id: blobID, upload_id: uploadID, parts: parts, recover_claim: attempt > 0)
+                )
+                guard response.completed, response.blob_id == blobID,
+                      let token = response.claim_token, !token.isEmpty else { throw RelayClientError.decodingFailed }
+                return response
+            } catch {
+                guard attempt < delays.count else { throw error }
+                switch error {
+                case let failure as URLError where [.timedOut, .networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet, .dnsLookupFailed].contains(failure.code):
+                    break
+                case RelayClientError.httpStatus(let status, _) where status >= 500:
+                    break
+                case RelayClientError.decodingFailed:
+                    break
+                default: throw error
+                }
+                try await Task.sleep(for: .milliseconds(delays[attempt]))
+            }
+        }
+        throw RelayClientError.decodingFailed
+    }
+
+    public func abortMediaUpload(blobID: String, uploadID: String) async throws {
+        struct Req: Encodable {
+            let blob_id: String
+            let upload_id: String
+        }
+        struct Resp: Decodable { let aborted: Bool }
+        let _: Resp = try await requestJSON(
             method: "POST",
-            path: "/v1/media/complete",
-            body: Req(blob_id: blobID, upload_id: uploadID, parts: parts)
+            path: "/v1/media/abort",
+            body: Req(blob_id: blobID, upload_id: uploadID)
         )
-        return resp.object_key
     }
 
     // MARK: - WebSocket 实时推送
@@ -563,11 +913,15 @@ public actor URLSessionRelayClient: RelayTransportClient {
         disconnectWebSocket()
         let generation = wsGeneration
         let token = try await ensureAuthenticated()
+        guard generation == wsGeneration else { return }
         let wsBase = baseURLString
             .replacingOccurrences(of: "https://", with: "wss://")
             .replacingOccurrences(of: "http://", with: "ws://")
         guard let url = URL(string: "\(wsBase)/v1/ws?token=\(token)") else {
             throw RelayClientError.invalidURL
+        }
+        guard Self.isAllowedRelayURL(url) else {
+            throw RelayClientError.httpStatus(0, "公网中转节点必须使用 HTTPS，禁止明文 HTTP")
         }
         let task = relaySession.webSocketTask(with: url)
         wsTask = task
@@ -638,6 +992,7 @@ public actor URLSessionRelayClient: RelayTransportClient {
                     createdAtUnix: w.created_at_unix,
                     expiresAtUnix: w.expires_at_unix
                 )
+                guard generation == wsGeneration else { return }
                 await onEnvelope(env)
             } catch {
                 break
@@ -659,6 +1014,9 @@ public actor URLSessionRelayClient: RelayTransportClient {
     ) async throws -> Resp {
         guard let url = URL(string: baseURLString + path) else {
             throw RelayClientError.invalidURL
+        }
+        guard Self.isAllowedRelayURL(url) else {
+            throw RelayClientError.httpStatus(0, "公网中转节点必须使用 HTTPS，禁止明文 HTTP")
         }
         var req = URLRequest(url: url)
         req.httpMethod = method

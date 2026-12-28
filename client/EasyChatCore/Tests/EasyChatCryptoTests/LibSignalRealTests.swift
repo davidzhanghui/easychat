@@ -45,4 +45,72 @@ final class LibSignalRealTests: XCTestCase {
         throw XCTSkip("LibSignalClient not linked in this build configuration")
         #endif
     }
+
+    func testOfficialLibSignalPersistenceAndRollback() async throws {
+        #if canImport(LibSignalClient)
+        let alice = try LibSignalSessionAdapter(localMailboxID: "alice-persist")
+        let bob = try LibSignalSessionAdapter(localMailboxID: "bob-persist")
+
+        let (bobBundle, otpks) = try await bob.generatePublishedBundle(oneTimeKeyCount: 4)
+        XCTAssertEqual(otpks.count, 4)
+        XCTAssertNotNil(bobBundle.kyberPreKeyID)
+        try await alice.establishSession(with: bobBundle)
+        let aliceHasSession = await alice.hasSession(for: "bob-persist")
+        XCTAssertTrue(aliceHasSession)
+
+        // 导出双端状态，模拟 App 重启重建实例
+        let aliceState1 = try await alice.exportState()
+        let bobState1 = try await bob.exportState()
+
+        let aliceRestarted = try LibSignalSessionAdapter(localMailboxID: "alice-persist", persistedState: aliceState1)
+        let bobRestarted = try LibSignalSessionAdapter(localMailboxID: "bob-persist", persistedState: bobState1)
+        let restartedHasSession = await aliceRestarted.hasSession(for: "bob-persist")
+        XCTAssertTrue(restartedHasSession)
+
+        let msg1 = Data("persisted-pqxdh-msg-1".utf8)
+        let c1 = try await aliceRestarted.encrypt(plaintext: msg1, for: "bob-persist")
+
+        // 模拟 Bob 解密后下游 R2 失败，回滚到接收前状态后再重试解密必须成功
+        let bobPreState = try await bobRestarted.exportState()
+        let firstDec = try await bobRestarted.decrypt(ciphertext: c1, from: "alice-persist")
+        XCTAssertEqual(firstDec, msg1)
+        try await bobRestarted.restoreState(bobPreState)
+        let retryDec = try await bobRestarted.decrypt(ciphertext: c1, from: "alice-persist")
+        XCTAssertEqual(retryDec, msg1)
+
+        // 验证双方棘轮持续正常推进
+        let c2 = try await bobRestarted.encrypt(plaintext: Data("bob-reply".utf8), for: "alice-persist")
+        let p2 = try await aliceRestarted.decrypt(ciphertext: c2, from: "bob-persist")
+        XCTAssertEqual(String(data: p2, encoding: .utf8), "bob-reply")
+        #else
+        throw XCTSkip("LibSignalClient not linked in this build configuration")
+        #endif
+    }
+
+    func testLegacySchemaV1SignalStateMigratesToV2() async throws {
+        #if canImport(LibSignalClient)
+        let alice = try LibSignalSessionAdapter(localMailboxID: "alice-v1")
+        let bob = try LibSignalSessionAdapter(localMailboxID: "bob-v1")
+        let bobBundle = try await bob.generatePublishedBundle()
+        try await alice.establishSession(with: bobBundle)
+
+        let v2Data = try await alice.exportState()
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: v2Data) as? [String: Any])
+        json["schemaVersion"] = 1
+        json.removeValue(forKey: "localMailboxID")
+        let v1Data = try JSONSerialization.data(withJSONObject: json)
+
+        let migrated = try LibSignalSessionAdapter(localMailboxID: "alice-v1", persistedState: v1Data)
+        let hasSession = await migrated.hasSession(for: "bob-v1")
+        XCTAssertTrue(hasSession)
+
+        let upgradedData = try await migrated.exportState()
+        let upgradedJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: upgradedData) as? [String: Any])
+        XCTAssertEqual(upgradedJSON["schemaVersion"] as? Int, 2)
+        XCTAssertEqual(upgradedJSON["localMailboxID"] as? String, "alice-v1")
+        XCTAssertThrowsError(try LibSignalSessionAdapter(localMailboxID: "other-user", persistedState: upgradedData))
+        #else
+        throw XCTSkip("LibSignalClient not linked in this build configuration")
+        #endif
+    }
 }

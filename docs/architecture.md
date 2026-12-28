@@ -100,15 +100,18 @@ sequenceDiagram
         S-->>B: 返回按 inbox_seq 升序排列的密文列表
     end
 
-    Note over B: 1. 本地按 msg_id 去重<br/>2. Signal 解密 + 附件完整性校验<br/>3. 事务写入 SQLCipher 并推进 lastAckedSeq
+    Note over B: 1. 本地按 msg_id 去重<br/>2. Signal 解密 + 附件完整性校验<br/>3. 原子写入消息、未读计数和 Signal 状态
     B->>S: ClientAck(inbox_seq, msg_id)
-    Note over S: 事务 DELETE 密文行<br/>同步删除关联 R2 临时对象
+    Note over S: 事务 DELETE 密文行<br/>同时登记清理任务，后台执行 R2 删除
 ```
 
 1. **发送端 Outbox**：未收到 `RelayAck` 前绝不丢弃消息，弱网下指数退避重试。
 2. **服务端持久化幂等**：`envelopes.msg_id` 建唯一索引，重复投递返回 `duplicate: true` 与原 `inbox_seq`。
 3. **单调游标补拉**：每次 WebSocket 重连均从本地 `lastAckedSeq` 调用 `PullSince` 补齐窗口期遗漏消息。
 4. **先落盘再 ACK**：接收端若本地落盘失败，**绝不发送 `ClientAck`**，服务端继续保留密文至签收或 48 小时到期。
+5. **独立补签**：落盘后如签收失败，客户端按 5、15、30 秒补签。重连时分页拉取尚未签收的信封，已落盘的消息仅补签。
+
+详见 [ADR-0006](adr/0006-delivery-and-cleanup.md)。
 
 ## 5. 无账号安全模型
 

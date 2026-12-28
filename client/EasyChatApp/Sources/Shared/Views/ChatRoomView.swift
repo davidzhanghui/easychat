@@ -414,10 +414,6 @@ public struct ChatRoomView: View {
     private func handlePickedFile(url: URL, kind: MediaKind) async {
         let secured = url.startAccessingSecurityScopedResource()
         defer { if secured { url.stopAccessingSecurityScopedResource() } }
-        guard let data = try? Data(contentsOf: url) else {
-            store.errorBanner = "读取本地文件失败"
-            return
-        }
         let utType = UTType(filenameExtension: url.pathExtension)
         let resolvedKind: MediaKind
         if kind == .document, let utType {
@@ -435,7 +431,7 @@ public struct ChatRoomView: View {
         }
         let mimeType = utType?.preferredMIMEType ?? "application/octet-stream"
         await store.sendAttachment(
-            data: data,
+            fileURL: url,
             fileName: url.lastPathComponent,
             mimeType: mimeType,
             kind: resolvedKind
@@ -502,12 +498,11 @@ public struct ChatRoomView: View {
                 return
             }
 
-            let data = try Data(contentsOf: movie.url)
             let ext = movie.url.pathExtension.isEmpty ? "mov" : movie.url.pathExtension.lowercased()
             let mimeType = UTType(filenameExtension: ext)?.preferredMIMEType ?? "video/quicktime"
             let fileName = "VID-\(Int(Date().timeIntervalSince1970)).\(ext)"
             await store.sendAttachment(
-                data: data,
+                fileURL: movie.url,
                 fileName: fileName,
                 mimeType: mimeType,
                 kind: .video

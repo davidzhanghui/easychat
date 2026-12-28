@@ -266,16 +266,17 @@ func TestEndToEndRelayZeroRetentionAndMediaQuotas(t *testing.T) {
 
 	// 6. 大文件配额校验：视频 200MB=20片，201MB拒绝；文档 50MB=5片，51MB拒绝
 	var initVideo struct {
-		BlobID    string `json:"blob_id"`
-		UploadID  string `json:"upload_id"`
-		ObjectKey string `json:"object_key"`
-		PartCount int    `json:"part_count"`
+		BlobID                  string `json:"blob_id"`
+		UploadID                string `json:"upload_id"`
+		ObjectKey               string `json:"object_key"`
+		PartCount               int    `json:"part_count"`
+		ExpectedCiphertextBytes int64  `json:"expected_ciphertext_bytes"`
 	}
 	if code := doJSON(t, http.MethodPost, base+"/v1/media/init", tokA, map[string]any{
 		"kind":       "video",
 		"size_bytes": 200 * 1024 * 1024,
-	}, &initVideo); code != http.StatusCreated || initVideo.PartCount != 20 {
-		t.Fatalf("video 200MiB init failed: code=%d parts=%d", code, initVideo.PartCount)
+	}, &initVideo); code != http.StatusCreated || initVideo.PartCount != 20 || initVideo.ExpectedCiphertextBytes != 209715860 {
+		t.Fatalf("video 200MiB init failed: code=%d parts=%d expected=%d", code, initVideo.PartCount, initVideo.ExpectedCiphertextBytes)
 	}
 	if code := doJSON(t, http.MethodPost, base+"/v1/media/init", tokA, map[string]any{
 		"kind":       "video",
@@ -284,14 +285,17 @@ func TestEndToEndRelayZeroRetentionAndMediaQuotas(t *testing.T) {
 		t.Fatalf("expected 400 for 201MiB video, got %d", code)
 	}
 	var initDoc struct {
-		ObjectKey string `json:"object_key"`
-		PartCount int    `json:"part_count"`
+		BlobID                  string `json:"blob_id"`
+		UploadID                string `json:"upload_id"`
+		ObjectKey               string `json:"object_key"`
+		PartCount               int    `json:"part_count"`
+		ExpectedCiphertextBytes int64  `json:"expected_ciphertext_bytes"`
 	}
 	if code := doJSON(t, http.MethodPost, base+"/v1/media/init", tokA, map[string]any{
 		"kind":       "document",
 		"size_bytes": 50 * 1024 * 1024,
-	}, &initDoc); code != http.StatusCreated || initDoc.PartCount != 5 {
-		t.Fatalf("doc 50MiB init failed: code=%d parts=%d", code, initDoc.PartCount)
+	}, &initDoc); code != http.StatusCreated || initDoc.PartCount != 5 || initDoc.ExpectedCiphertextBytes != 52428965 {
+		t.Fatalf("doc 50MiB init failed: code=%d parts=%d expected=%d", code, initDoc.PartCount, initDoc.ExpectedCiphertextBytes)
 	}
 	if code := doJSON(t, http.MethodPost, base+"/v1/media/init", tokA, map[string]any{
 		"kind":       "document",
@@ -300,13 +304,31 @@ func TestEndToEndRelayZeroRetentionAndMediaQuotas(t *testing.T) {
 		t.Fatalf("expected 400 for 51MiB document, got %d", code)
 	}
 
-	// 7. 48 小时 TTL 到期自动物理清理密文与 R2 临时对象
+	// 7. 48 小时 TTL 到期自动物理清理：
+	// - 视频已完成合并并绑定消息 -> 触发 DeleteObject
+	// - 文档保持未完成上传 -> 触发 AbortMultipartUpload（而非 DeleteObject）
+	videoParts := make([]media.CompletedPart, initVideo.PartCount)
+	for i := 1; i <= initVideo.PartCount; i++ {
+		videoParts[i-1] = media.CompletedPart{PartNumber: i, ETag: fmt.Sprintf("etag-%d", i)}
+	}
+	var completeVideo struct {
+		ClaimToken string `json:"claim_token"`
+		ObjectKey  string `json:"object_key"`
+	}
+	if code := doJSON(t, http.MethodPost, base+"/v1/media/complete", tokA, map[string]any{
+		"blob_id":   initVideo.BlobID,
+		"upload_id": initVideo.UploadID,
+		"parts":     videoParts,
+	}, &completeVideo); code != http.StatusOK || completeVideo.ClaimToken == "" {
+		t.Fatalf("video complete failed: code=%d resp=%+v", code, completeVideo)
+	}
 	if code := doJSON(t, http.MethodPost, base+"/v1/messages", "", map[string]any{
-		"msg_id":               "ttl-expire-1",
-		"recipient_mailbox_id": mbB,
-		"delivery_token":       deliveryToken,
-		"ciphertext":           []byte("will-expire"),
-		"attachment_key":       initVideo.ObjectKey,
+		"msg_id":                 "ttl-expire-1",
+		"recipient_mailbox_id":   mbB,
+		"delivery_token":         deliveryToken,
+		"ciphertext":             []byte("will-expire"),
+		"attachment_key":         completeVideo.ObjectKey,
+		"attachment_claim_token": completeVideo.ClaimToken,
 	}, nil); code != http.StatusAccepted {
 		t.Fatalf("ttl send status=%d", code)
 	}
@@ -318,12 +340,21 @@ func TestEndToEndRelayZeroRetentionAndMediaQuotas(t *testing.T) {
 	if purgeRes.DeletedEnvelopes != 1 {
 		t.Fatalf("expected 1 purged envelope, got %+v", purgeRes)
 	}
+	env.api.ProcessCleanupJobs(context.Background())
 	deletedKeys := env.mockR2.DeletedKeys()
 	deletedSet := make(map[string]bool, len(deletedKeys))
 	for _, k := range deletedKeys {
 		deletedSet[k] = true
 	}
-	if len(deletedKeys) != 2 || !deletedSet[initVideo.ObjectKey] || !deletedSet[initDoc.ObjectKey] {
-		t.Fatalf("expected both R2 objects (%q, %q) deleted on TTL purge, got %v", initVideo.ObjectKey, initDoc.ObjectKey, deletedKeys)
+	if !deletedSet[initVideo.ObjectKey] {
+		t.Fatalf("expected completed video object %q deleted on TTL purge, got %v", initVideo.ObjectKey, deletedKeys)
+	}
+	aborted := env.mockR2.AbortedUploads()
+	abortedSet := make(map[string]bool, len(aborted))
+	for _, u := range aborted {
+		abortedSet[u] = true
+	}
+	if !abortedSet[initDoc.UploadID] {
+		t.Fatalf("expected incomplete doc upload %q aborted on TTL purge, got %v", initDoc.UploadID, aborted)
 	}
 }

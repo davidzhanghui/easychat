@@ -6,6 +6,15 @@ APP_DIR="$REPO_ROOT/client/EasyChatApp"
 OUT_DIR="$REPO_ROOT/build/macos"
 DERIVED_DIR="$REPO_ROOT/build/DerivedData-macOS"
 
+if [[ "${EASYCHAT_FORCE_PURE_SWIFT:-0}" == "1" ]]; then
+  echo "❌ 正式 macOS 构建禁止设置 EASYCHAT_FORCE_PURE_SWIFT=1" >&2
+  exit 1
+fi
+if [[ ! -d "$REPO_ROOT/client/Vendor/LibSignalFfi.xcframework/macos-arm64" ]] || [[ ! -f "$REPO_ROOT/client/Vendor/libsignal/Package.swift" ]]; then
+  echo "❌ 缺少官方 libsignal macOS slice (client/Vendor/LibSignalFfi.xcframework/macos-arm64)" >&2
+  exit 1
+fi
+
 echo "▶ 1. XcodeGen 生成 EasyChat.xcodeproj..."
 (cd "$APP_DIR" && xcodegen generate)
 

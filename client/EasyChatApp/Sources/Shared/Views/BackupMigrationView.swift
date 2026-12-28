@@ -1,4 +1,5 @@
 import EasyChatDomain
+import EasyChatStorage
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -12,6 +13,8 @@ public struct BackupMigrationView: View {
     @State private var exportURL: URL?
     @State private var showExporter = false
     @State private var showImporter = false
+    @State private var pendingImport: URL?
+    @State private var confirmRestore = false
     @State private var feedbackText: String?
 
     public init(store: AppStore) {
@@ -152,7 +155,14 @@ public struct BackupMigrationView: View {
         #endif
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.data]) { result in
             guard case .success(let url) = result else { return }
-            Task { await handleImport(url: url) }
+            pendingImport = url
+            confirmRestore = true
+        }
+        .alert("确认替换本机数据？", isPresented: $confirmRestore, presenting: pendingImport) { url in
+            Button("取消", role: .cancel) {}
+            Button("替换并恢复", role: .destructive) { Task { await handleImport(url: url) } }
+        } message: { _ in
+            Text("恢复会替换本机身份、联系人、消息和附件。请使用最新备份，先停止旧设备上的轻聊，之后只在本机使用此身份。")
         }
     }
 
@@ -168,6 +178,8 @@ public struct BackupMigrationView: View {
             try data.write(to: dst, options: .atomic)
             exportURL = dst
             feedbackText = "已导出加密备份：\(dst.lastPathComponent)（\(formatByteSize(Int64(data.count)))）"
+        } catch VaultError.operationsInProgress {
+            feedbackText = "正在同步消息或传输附件，请稍后重试。"
         } catch {
             feedbackText = "导出失败：\(error.localizedDescription)"
         }
@@ -180,6 +192,8 @@ public struct BackupMigrationView: View {
             let data = try Data(contentsOf: url)
             try await store.importEncryptedBackup(data: data, passphrase: passphrase)
             feedbackText = "恢复成功"
+        } catch VaultError.operationsInProgress {
+            feedbackText = "正在同步消息或传输附件，请稍后重试。"
         } catch {
             feedbackText = "导入失败（请确认口令正确且文件未被篡改）：\(error.localizedDescription)"
         }

@@ -134,6 +134,37 @@ final class PinnedTLSAndStreamTests: XCTestCase {
         XCTAssertEqual(result.etag, "abc123etag")
         XCTAssertEqual(uploadAttempts, 2)
     }
+
+    func testRelayURLSecurityPolicyBlocksPublicHTTPAndAllowsLocalAndHTTPS() {
+        let allowed = [
+            "https://107.172.102.182:8088",
+            "https://relay.example.com",
+            "wss://107.172.102.182:8088/v1/ws",
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+            "http://192.168.1.10:8080",
+            "http://10.0.0.2:8080",
+            "http://172.16.5.1:8080",
+            "http://macbook.local:8080",
+        ]
+        for raw in allowed {
+            let url = URL(string: raw)!
+            XCTAssertTrue(URLSessionRelayClient.isAllowedRelayURL(url), "expected allowed: \(raw)")
+        }
+
+        let denied = [
+            "http://107.172.102.182:8088",
+            "http://relay.example.com",
+            "ws://107.172.102.182:8088/v1/ws",
+            "http://172.32.0.1:8080",
+            "ftp://127.0.0.1:8080",
+        ]
+        for raw in denied {
+            let url = URL(string: raw)!
+            XCTAssertFalse(URLSessionRelayClient.isAllowedRelayURL(url), "expected denied: \(raw)")
+        }
+    }
 }
 
 private final class MockR2URLProtocol: URLProtocol, @unchecked Sendable {

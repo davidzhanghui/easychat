@@ -21,7 +21,11 @@ var (
 	ErrInvalidSignature = errors.New("invalid ed25519 signature")
 	// ErrInvalidToken 表示 Bearer Token 无效或已过期。
 	ErrInvalidToken = errors.New("invalid or expired token")
+	// ErrChallengeLimitExceeded 表示待消费鉴权挑战已达到内存上限。
+	ErrChallengeLimitExceeded = errors.New("too many pending challenges")
 )
+
+const DefaultMaxPendingChallenges = 10000
 
 type challengeEntry struct {
 	mailboxID string
@@ -48,6 +52,7 @@ type Authenticator struct {
 	secret       []byte
 	challengeTTL time.Duration
 	tokenTTL     time.Duration
+	maxPending   int
 
 	mu         sync.Mutex
 	challenges map[string]challengeEntry
@@ -59,8 +64,19 @@ func NewAuthenticator(secret string, challengeTTL, tokenTTL time.Duration) *Auth
 		secret:       []byte(secret),
 		challengeTTL: challengeTTL,
 		tokenTTL:     tokenTTL,
+		maxPending:   DefaultMaxPendingChallenges,
 		challenges:   make(map[string]challengeEntry),
 	}
+}
+
+// SetMaxPendingChallenges 配置待消费挑战的内存上限（防止无界增长 DoS）。
+func (a *Authenticator) SetMaxPendingChallenges(limit int) {
+	if limit <= 0 {
+		return
+	}
+	a.mu.Lock()
+	a.maxPending = limit
+	a.mu.Unlock()
 }
 
 // MailboxIDFromPublicKey 将 Ed25519 公钥确定性映射为信箱 ID（取 SHA-256 前 16 字节十六进制）。
@@ -97,6 +113,10 @@ func (a *Authenticator) IssueChallenge(mailboxID, pubB64 string, now time.Time) 
 		if !v.expiresAt.After(now) {
 			delete(a.challenges, k)
 		}
+	}
+	if len(a.challenges) >= a.maxPending {
+		a.mu.Unlock()
+		return ChallengeResponse{}, ErrChallengeLimitExceeded
 	}
 	a.challenges[id] = challengeEntry{
 		mailboxID: mailboxID,

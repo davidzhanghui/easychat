@@ -19,6 +19,7 @@ targets:
       - path: Sources/iOS
       - path: Resources/iOS/Assets.xcassets
     dependencies:
+      - sdk: libc++.tbd
       - sdk: AVKit.framework
       - sdk: AVFoundation.framework
       - sdk: PDFKit.framework
@@ -57,6 +58,8 @@ targets:
     info:
       path: Sources/iOS/Info.plist
       properties:
+        # 仅为支持用户自建公网裸 IP 自签名 TLS 1.3 + SHA-256 证书固定（NSExceptionDomains 不支持裸 IP）；
+        # 公网防明文降级（禁止 http/ws）由 URLSessionRelayClient.isAllowedRelayURL 在代码层强制执行。
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
 
@@ -103,5 +106,7 @@ targets:
     info:
       path: Sources/macOS/Info.plist
       properties:
+        # 仅为支持用户自建公网裸 IP 自签名 TLS 1.3 + SHA-256 证书固定（NSExceptionDomains 不支持裸 IP）；
+        # 公网防明文降级（禁止 http/ws）由 URLSessionRelayClient.isAllowedRelayURL 在代码层强制执行。
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true

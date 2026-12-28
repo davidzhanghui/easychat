@@ -28,9 +28,9 @@ public struct RatchetSessionSnapshot: Sendable, Codable, Equatable {
     }
 }
 
-/// 基于 X25519 DH + HKDF-SHA256 链式棘轮 + AES-256-GCM 的前向安全会话引擎。
-/// 在 macOS 未构建 `LibSignalFfi.xcframework` 或无外部 Rust FFI 时提供真正的每消息独立密钥与前向安全，
-/// 并支持完整会话快照导出与恢复、乱序消息跳钥缓冲。
+/// 基于 X25519 DH + HKDF-SHA256 对称链式棘轮 + AES-256-GCM 的轻量测试兜底引擎。
+/// ⚠️ 仅限未链接 `LibSignalClient` 的纯 Swift 单元测试验证，缺少 DH 棘轮与泄露自愈，
+/// **严禁用于生产通信**；正式客户端 `AppStore` 必须使用官方 `LibSignalSessionAdapter`。
 public actor DoubleRatchetSessionEngine: SignalSessionEngine {
     private static let maxSkippedMessages = 64
 

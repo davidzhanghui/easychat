@@ -8,6 +8,8 @@ public enum EasyChatLimits {
     public static let maxNonVideoBytes: Int64 = 50 * 1024 * 1024
     /// Cloudflare R2 分片切片固定大小：10 MiB。
     public static let chunkSizeBytes: Int64 = 10 * 1024 * 1024
+    /// 每个密文块的协议封装开销（4B length + 1B isFinal + 12B nonce + 16B GCM tag）。
+    public static let chunkOverheadBytes: Int64 = 33
     /// 服务端密文与临时附件最长留存时间：48 小时（2 天）。
     public static let maxServerTTLSeconds: TimeInterval = 48 * 60 * 60
     /// Cloudflare R2 存储桶名称。
@@ -47,6 +49,13 @@ public func validateMediaQuota(kind: MediaKind, sizeBytes: Int64, chunkSize: Int
     }
     let parts = (sizeBytes + chunkSize - 1) / chunkSize
     return Int(parts)
+}
+
+/// 按当前密文流协议计算预期密文总字节数（须与服务端 `media.ExpectedCiphertextSize` 一致）。
+public func expectedCiphertextBytes(plaintextSize: Int64, chunkSize: Int64 = EasyChatLimits.chunkSizeBytes) -> Int64 {
+    guard plaintextSize > 0, chunkSize > 0 else { return 0 }
+    let parts = (plaintextSize + chunkSize - 1) / chunkSize
+    return plaintextSize + parts * EasyChatLimits.chunkOverheadBytes
 }
 
 public enum MessageDeliveryState: String, Sendable, Codable, Equatable {
@@ -99,6 +108,7 @@ public struct RelayEnvelope: Sendable, Codable, Equatable {
     public let messageType: CipherMessageType
     public let ciphertext: Data
     public let attachmentKey: String?
+    public let attachmentClaimToken: String?
     public let inboxSeq: Int64
     public let createdAtUnix: Int64
     public let expiresAtUnix: Int64
@@ -110,6 +120,7 @@ public struct RelayEnvelope: Sendable, Codable, Equatable {
         messageType: CipherMessageType,
         ciphertext: Data,
         attachmentKey: String? = nil,
+        attachmentClaimToken: String? = nil,
         inboxSeq: Int64 = 0,
         createdAtUnix: Int64 = 0,
         expiresAtUnix: Int64 = 0
@@ -120,6 +131,7 @@ public struct RelayEnvelope: Sendable, Codable, Equatable {
         self.messageType = messageType
         self.ciphertext = ciphertext
         self.attachmentKey = attachmentKey
+        self.attachmentClaimToken = attachmentClaimToken
         self.inboxSeq = inboxSeq
         self.createdAtUnix = createdAtUnix
         self.expiresAtUnix = expiresAtUnix

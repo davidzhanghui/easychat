@@ -63,3 +63,116 @@ final class VaultAndClientTests: XCTestCase {
         XCTAssertEqual(remaining[0].msgID, "m1")
     }
 }
+
+extension VaultAndClientTests {
+    func testAtomicReceiveAndBackupReplacesSignalState() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let key = InMemoryMasterKeyProvider()
+        let vault = try EncryptedVaultStore(baseDirectory: root, masterKeyProvider: key)
+        let id = IdentityKeyGenerator.generateIdentity(displayName: "A")
+        try await vault.saveIdentity(id)
+        let before = Data([1]), after = Data([2])
+        try await vault.saveSignalStateData(before)
+        let message = ChatMessage(msgID: "rx", conversationID: "peer", isOutgoing: false, content: .text("ok"), state: .delivered, inboxSeq: 5)
+        try await vault.commitSignalState(after, replacing: before, incoming: message)
+        do {
+            try await vault.commitSignalState(before, replacing: before)
+            XCTFail("stale writer must not overwrite committed state")
+        } catch VaultError.staleSignalState {}
+        let reopened = try EncryptedVaultStore(baseDirectory: root, masterKeyProvider: key)
+        let exists = await reopened.hasMessage(msgID: "rx")
+        XCTAssertTrue(exists)
+        let result = await reopened.exportBackupPayload()
+        let backup = try XCTUnwrap(result)
+        let bytes = try EncryptedBackupArchive.seal(backup, passphrase: "secret")
+        let restored = try EncryptedVaultStore(baseDirectory: root.appendingPathComponent("restore"), masterKeyProvider: InMemoryMasterKeyProvider())
+        try await restored.saveSignalStateData(Data([99]))
+        try await restored.importBackupPayload(EncryptedBackupArchive.open(bytes, passphrase: "secret"))
+        let saved = await restored.loadSignalStateData()
+        XCTAssertEqual(saved, after)
+    }
+}
+
+extension VaultAndClientTests {
+    func testBackupRestoresRealConversationAndRejectsDifferentIdentity() async throws {
+        #if canImport(LibSignalClient)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = IdentityKeyGenerator.generateIdentity(displayName: "receiver")
+        let mailbox = id.identity.mailboxID
+        let receiver = try LibSignalSessionAdapter(localMailboxID: mailbox)
+        let sender = try LibSignalSessionAdapter(localMailboxID: "sender")
+        try await sender.establishSession(with: receiver.generatePublishedBundle())
+        let vault = try EncryptedVaultStore(baseDirectory: root, masterKeyProvider: InMemoryMasterKeyProvider())
+        let initial = try await receiver.exportState()
+        try await vault.saveIdentity(id, signalState: initial)
+        let cipher = try await sender.encrypt(plaintext: Data("first".utf8), for: mailbox)
+        _ = try await receiver.decrypt(ciphertext: cipher, from: "sender")
+        let msg = ChatMessage(msgID: "m", conversationID: "sender", isOutgoing: false, content: .text("first"), state: .delivered, inboxSeq: 1)
+        try await vault.commitSignalState(receiver.exportState(), replacing: initial, incoming: msg)
+        let result = await vault.exportBackupPayload()
+        let archive = try EncryptedBackupArchive.seal(XCTUnwrap(result), passphrase: "test")
+        let payload = try EncryptedBackupArchive.open(archive, passphrase: "test")
+        let snapshot = try XCTUnwrap(payload.signalStateData)
+        XCTAssertThrowsError(try LibSignalSessionAdapter(localMailboxID: "other", persistedState: snapshot))
+        let restored = try LibSignalSessionAdapter(localMailboxID: mailbox, persistedState: snapshot)
+        let reply = try await restored.encrypt(plaintext: Data("reply".utf8), for: "sender")
+        let decoded = try await sender.decrypt(ciphertext: reply, from: mailbox)
+        XCTAssertEqual(decoded, Data("reply".utf8))
+        #else
+        throw XCTSkip("libsignal unavailable")
+        #endif
+    }
+
+    func testIndexWriteFailureLeavesMessageAndSignalUnchanged() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = try EncryptedVaultStore(baseDirectory: root, masterKeyProvider: InMemoryMasterKeyProvider())
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("vault.enc"), withIntermediateDirectories: true)
+        let msg = ChatMessage(msgID: "failed", conversationID: "peer", isOutgoing: false, content: .text("failed"), state: .delivered)
+        do {
+            try await vault.commitSignalState(Data([1]), replacing: nil, incoming: msg)
+            XCTFail("expected file write failure")
+        } catch {}
+        let state = await vault.loadSignalStateData()
+        let exists = await vault.hasMessage(msgID: "failed")
+        XCTAssertNil(state)
+        XCTAssertFalse(exists)
+    }
+}
+
+extension VaultAndClientTests {
+    func testRestoreStagesAttachmentsAndKeepsOldVaultOnFailure() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let key = InMemoryMasterKeyProvider()
+        let target = try EncryptedVaultStore(baseDirectory: root, masterKeyProvider: key)
+        let old = IdentityKeyGenerator.generateIdentity(displayName: "old")
+        let new = IdentityKeyGenerator.generateIdentity(displayName: "new")
+        try await target.saveIdentity(old, signalState: Data([1]))
+        let path = try await target.writeEncryptedAttachment(blobID: "a", data: Data([1]))
+        let file = AttachmentRecord(blobID: "a", kind: .image, fileName: "a", mimeType: "image/png", sizeBytes: 1, localRelativePath: path)
+        let msg = ChatMessage(msgID: "photo", conversationID: "peer", isOutgoing: false, content: .image(file), state: .delivered)
+        func backup(_ encoded: String) -> BackupArchivePayload {
+            BackupArchivePayload(identity: new, contacts: [], messages: [msg], lastAckedSeq: 2,
+                                 signalStateData: Data([2]), attachmentDataBase64: [path: encoded])
+        }
+        do {
+            try await target.importBackupPayload(backup("!invalid"))
+            XCTFail("invalid attachment should not commit")
+        } catch VaultError.invalidPath {}
+        let oldID = await target.loadIdentity()
+        let oldFile = try await target.readEncryptedAttachment(relativePath: path)
+        XCTAssertEqual(oldID?.identity.mailboxID, old.identity.mailboxID)
+        XCTAssertEqual(oldFile, Data([1]))
+        try await target.importBackupPayload(backup(Data([2]).base64EncodedString()))
+        let reopened = try EncryptedVaultStore(baseDirectory: root, masterKeyProvider: key)
+        let restoredID = await reopened.loadIdentity()
+        let restoredFile = try await reopened.readEncryptedAttachment(relativePath: path)
+        let restoredState = await reopened.loadSignalStateData()
+        XCTAssertEqual(restoredID?.identity.mailboxID, new.identity.mailboxID)
+        XCTAssertEqual(restoredFile, Data([2]))
+        XCTAssertEqual(restoredState, Data([2]))
+    }
+}

@@ -70,3 +70,27 @@ func TestChallengeRejectsWrongKeySignature(t *testing.T) {
 		t.Fatalf("expected ErrInvalidSignature, got %v", err)
 	}
 }
+
+func TestChallengeLimitPreventsUnboundedMemoryGrowth(t *testing.T) {
+	a := NewAuthenticator(strings.Repeat("m", 32), 2*time.Minute, time.Hour)
+	a.SetMaxPendingChallenges(2)
+	now := time.Now().UTC()
+
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	mb := MailboxIDFromPublicKey(pub)
+	pubB64 := base64.StdEncoding.EncodeToString(pub)
+
+	if _, err := a.IssueChallenge(mb, pubB64, now); err != nil {
+		t.Fatalf("challenge 1 failed: %v", err)
+	}
+	if _, err := a.IssueChallenge(mb, pubB64, now); err != nil {
+		t.Fatalf("challenge 2 failed: %v", err)
+	}
+	if _, err := a.IssueChallenge(mb, pubB64, now); !errors.Is(err, ErrChallengeLimitExceeded) {
+		t.Fatalf("expected ErrChallengeLimitExceeded, got %v", err)
+	}
+	// 过期后自动回收并恢复签发
+	if _, err := a.IssueChallenge(mb, pubB64, now.Add(3*time.Minute)); err != nil {
+		t.Fatalf("expected challenge to succeed after expiry purge, got %v", err)
+	}
+}

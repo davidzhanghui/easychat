@@ -75,7 +75,7 @@ public enum EncryptedBackupArchive {
         } catch {
             throw BackupArchiveError.corruptedArchive
         }
-        guard payload.schemaVersion == 1 else {
+        guard payload.schemaVersion == 2 else {
             throw BackupArchiveError.unsupportedVersion(payload.schemaVersion)
         }
         return payload

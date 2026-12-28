@@ -214,11 +214,12 @@ final class LiveEndToEndTests: XCTestCase {
                     )
                     completedParts.append(done)
                 }
-                let objectKey = try await aliceClient.completeMediaUpload(
+                let completeResp = try await aliceClient.completeMediaUpload(
                     blobID: initResp.blob_id,
                     uploadID: initResp.upload_id,
                     parts: completedParts
                 )
+                let claimToken = try XCTUnwrap(completeResp.claim_token)
 
                 // 通过端到端加密通道发送完整 WireAttachmentPayload 清单（含 fileKey 与 SHA-256）
                 let attMsgID = "live-att-\(sample.name)-\(UUID().uuidString)"
@@ -241,7 +242,8 @@ final class LiveEndToEndTests: XCTestCase {
                     senderMailboxID: aliceID.identity.mailboxID,
                     messageType: encManifest.type,
                     ciphertext: encManifest.body,
-                    attachmentKey: objectKey
+                    attachmentKey: completeResp.object_key,
+                    attachmentClaimToken: claimToken
                 ), deliveryToken: tokenAtoB)
 
                 // Bob 拉取并解密 WireAttachmentPayload，再从 Cloudflare R2 真实下载密文、解密还原并校验 SHA-256

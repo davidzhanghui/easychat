@@ -49,19 +49,23 @@ func main() {
 	hub := relay.NewHub()
 	api := httpapi.NewServer(cfg, store, authenticator, mediaStore, hub)
 
+	workerDone := make(chan struct{})
+	go func() { defer close(workerDone); api.RunCleanupWorker(ctx) }()
+	defer func() { stop(); <-workerDone }()
 	go func() {
-		ticker := time.NewTicker(cfg.PurgeInterval)
-		defer ticker.Stop()
+		purgeTicker := time.NewTicker(cfg.PurgeInterval)
+		defer purgeTicker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-purgeTicker.C:
 				res, err := api.RunPurge(ctx)
 				if err != nil {
 					log.Printf("purge error: %v", err)
-				} else if res.DeletedEnvelopes > 0 || res.DeletedPairCodes > 0 || len(res.DeletedObjectKeys) > 0 {
-					log.Printf("purge complete: envelopes=%d pairs=%d objects=%d", res.DeletedEnvelopes, res.DeletedPairCodes, len(res.DeletedObjectKeys))
+				} else if res.DeletedEnvelopes > 0 || res.DeletedPairCodes > 0 || res.EnqueuedDeletes > 0 || res.EnqueuedAborts > 0 {
+					log.Printf("purge complete: envelopes=%d pairs=%d enqueued_deletes=%d enqueued_aborts=%d",
+						res.DeletedEnvelopes, res.DeletedPairCodes, res.EnqueuedDeletes, res.EnqueuedAborts)
 				}
 			}
 		}

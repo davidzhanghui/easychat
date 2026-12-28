@@ -4,6 +4,8 @@ import Foundation
 
 public enum VaultError: Error, Sendable, Equatable {
     case decryptionFailed
+    case operationsInProgress
+    case staleSignalState
     case invalidPath
     case attachmentNotFound
 }
@@ -16,6 +18,8 @@ private struct VaultIndexSnapshot: Codable, Sendable {
     var relayServerURL: String
     var pinnedCertSHA256: String?
     var ratchetSnapshotsData: Data?
+    var signalStateData: Data?
+    var attachmentGeneration: UUID?
 }
 
 /// 本地零明文加密仓库：
@@ -24,7 +28,7 @@ private struct VaultIndexSnapshot: Codable, Sendable {
 /// - 支持按联系人/类型统计占用、单会话清理、批量永久删除及 `.ecbk` 备份导出/导入。
 public actor EncryptedVaultStore: LocalMessageStore {
     private let baseDirectory: URL
-    private let attachmentsDirectory: URL
+    private var attachmentsDirectory: URL
     private let indexFileURL: URL
     private let masterKeyProvider: MasterKeyProvider
     private var cachedMasterKey: SymmetricKey?
@@ -62,6 +66,9 @@ public actor EncryptedVaultStore: LocalMessageStore {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             self.snapshot = try decoder.decode(VaultIndexSnapshot.self, from: plaintext)
+            if let generation = self.snapshot.attachmentGeneration {
+                self.attachmentsDirectory = baseDirectory.appendingPathComponent(generation.uuidString, isDirectory: true)
+            }
         }
     }
 
@@ -88,9 +95,11 @@ public actor EncryptedVaultStore: LocalMessageStore {
         snapshot.identity
     }
 
-    public func saveIdentity(_ secrets: LocalIdentitySecrets) throws {
+    public func saveIdentity(_ secrets: LocalIdentitySecrets, signalState: Data? = nil) throws {
+        let previous = snapshot
         snapshot.identity = secrets
-        try persistIndex()
+        snapshot.signalStateData = signalState
+        do { try persistIndex() } catch { snapshot = previous; throw error }
     }
 
     public func loadRelayServerURL() -> String {
@@ -119,6 +128,33 @@ public actor EncryptedVaultStore: LocalMessageStore {
 
     public func loadRatchetSnapshotsData() -> Data? {
         snapshot.ratchetSnapshotsData
+    }
+
+    public func saveSignalStateData(_ data: Data) throws {
+        try commitSignalState(data, replacing: snapshot.signalStateData)
+    }
+
+    /// 只允许从当前版本提交。消息、未读数与会话状态一起原子写入同一份索引。
+    public func commitSignalState(_ data: Data, replacing expected: Data?,
+                                  incoming: ChatMessage? = nil, incrementUnread: Bool = false) throws {
+        guard snapshot.signalStateData == expected else { throw VaultError.staleSignalState }
+        let previous = snapshot
+        snapshot.signalStateData = data
+        do {
+            if let incoming {
+                guard !hasMessage(msgID: incoming.msgID) else { throw VaultError.staleSignalState }
+                try appendChatMessage(incoming, incrementUnread: incrementUnread)
+            } else {
+                try persistIndex()
+            }
+        } catch {
+            snapshot = previous
+            throw error
+        }
+    }
+
+    public func loadSignalStateData() -> Data? {
+        snapshot.signalStateData
     }
 
     // MARK: - 联系人管理
@@ -203,7 +239,10 @@ public actor EncryptedVaultStore: LocalMessageStore {
         try persistIndex()
     }
 
-    // MARK: - 加密附件读写
+    // MARK: - 加密附件读写（ECVB1 4 MiB 流式分块加密，向下兼容旧单块格式）
+
+    private static let streamBlobMagic = Data("ECVB1".utf8)
+    private static let streamBlobChunkSize = 4 * 1024 * 1024
 
     public func writeEncryptedAttachment(blobID: String, data plaintext: Data) throws -> String {
         let safeName = blobID.replacingOccurrences(of: "/", with: "_")
@@ -218,6 +257,64 @@ public actor EncryptedVaultStore: LocalMessageStore {
         return rel
     }
 
+    /// 流式加密本地文件到 Vault（4 MiB 分块 AES-256-GCM + 魔数 ECVB1），避免将 200 MiB 视频整包读入内存。
+    public func writeEncryptedAttachment(blobID: String, fromFile sourceURL: URL) throws -> String {
+        let safeName = blobID.replacingOccurrences(of: "/", with: "_")
+        guard !safeName.isEmpty, !safeName.contains("..") else {
+            throw VaultError.invalidPath
+        }
+        let rel = "\(safeName).ecblob"
+        let finalURL = attachmentsDirectory.appendingPathComponent(rel)
+        let tempURL = attachmentsDirectory.appendingPathComponent(".\(safeName).\(UUID().uuidString).tmp")
+        let fm = FileManager.default
+        let key = try requireKey()
+
+        guard fm.createFile(atPath: tempURL.path, contents: nil) else {
+            throw VaultError.decryptionFailed
+        }
+        do {
+            let inHandle = try FileHandle(forReadingFrom: sourceURL)
+            defer { try? inHandle.close() }
+            let outHandle = try FileHandle(forWritingTo: tempURL)
+            defer { try? outHandle.close() }
+
+            try outHandle.write(contentsOf: Self.streamBlobMagic)
+            var index = 0
+            let first = try Self.readExact(from: inHandle, maxBytes: Self.streamBlobChunkSize)
+            if first.isEmpty {
+                let cipher = try Self.encrypt(Data(), key: key, aad: "easychat-blob-v2|\(rel)|0|1")
+                try outHandle.write(contentsOf: Self.encodeChunkHeader(count: cipher.count, isFinal: true))
+                try outHandle.write(contentsOf: cipher)
+            } else {
+                var buffered = first
+                while true {
+                    let next = try Self.readExact(from: inHandle, maxBytes: Self.streamBlobChunkSize)
+                    let isFinal = next.isEmpty
+                    let slice = buffered
+                    let chunkIndex = index
+                    try autoreleasepool {
+                        let aad = "easychat-blob-v2|\(rel)|\(chunkIndex)|\(isFinal ? 1 : 0)"
+                        let cipher = try Self.encrypt(slice, key: key, aad: aad)
+                        try outHandle.write(contentsOf: Self.encodeChunkHeader(count: cipher.count, isFinal: isFinal))
+                        try outHandle.write(contentsOf: cipher)
+                    }
+                    index += 1
+                    if isFinal { break }
+                    buffered = next
+                }
+            }
+            if fm.fileExists(atPath: finalURL.path) {
+                _ = try fm.replaceItemAt(finalURL, withItemAt: tempURL)
+            } else {
+                try fm.moveItem(at: tempURL, to: finalURL)
+            }
+            return rel
+        } catch {
+            try? fm.removeItem(at: tempURL)
+            throw error
+        }
+    }
+
     public func readEncryptedAttachment(relativePath: String) throws -> Data {
         guard !relativePath.isEmpty, !relativePath.contains(".."), !relativePath.contains("/") else {
             throw VaultError.invalidPath
@@ -226,9 +323,121 @@ public actor EncryptedVaultStore: LocalMessageStore {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw VaultError.attachmentNotFound
         }
-        let cipher = try Data(contentsOf: url)
         let key = try requireKey()
+        let inHandle = try FileHandle(forReadingFrom: url)
+        let prefix = try Self.readExact(from: inHandle, maxBytes: Self.streamBlobMagic.count)
+        try? inHandle.close()
+
+        if prefix == Self.streamBlobMagic {
+            var output = Data()
+            let readHandle = try FileHandle(forReadingFrom: url)
+            defer { try? readHandle.close() }
+            try Self.decryptStreamBlob(from: readHandle, relativePath: relativePath, key: key) { plain in
+                output.append(plain)
+            }
+            return output
+        }
+
+        let cipher = try Data(contentsOf: url)
         return try Self.decrypt(cipher, key: key, aad: "easychat-blob|\(relativePath)")
+    }
+
+    /// 流式解密本地加密附件至指定临时文件（兼容 ECVB1 与旧单块格式）。
+    public func decryptAttachment(relativePath: String, toFile destinationURL: URL) throws {
+        guard !relativePath.isEmpty, !relativePath.contains(".."), !relativePath.contains("/") else {
+            throw VaultError.invalidPath
+        }
+        let url = attachmentsDirectory.appendingPathComponent(relativePath)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else {
+            throw VaultError.attachmentNotFound
+        }
+        if fm.fileExists(atPath: destinationURL.path) {
+            try? fm.removeItem(at: destinationURL)
+        }
+        guard fm.createFile(atPath: destinationURL.path, contents: nil) else {
+            throw VaultError.decryptionFailed
+        }
+        let key = try requireKey()
+        do {
+            let probe = try FileHandle(forReadingFrom: url)
+            let prefix = try Self.readExact(from: probe, maxBytes: Self.streamBlobMagic.count)
+            try? probe.close()
+
+            if prefix == Self.streamBlobMagic {
+                let inHandle = try FileHandle(forReadingFrom: url)
+                defer { try? inHandle.close() }
+                let outHandle = try FileHandle(forWritingTo: destinationURL)
+                defer { try? outHandle.close() }
+                try Self.decryptStreamBlob(from: inHandle, relativePath: relativePath, key: key) { plain in
+                    try outHandle.write(contentsOf: plain)
+                }
+            } else {
+                let cipher = try Data(contentsOf: url)
+                let plain = try Self.decrypt(cipher, key: key, aad: "easychat-blob|\(relativePath)")
+                try plain.write(to: destinationURL, options: .atomic)
+            }
+        } catch {
+            try? fm.removeItem(at: destinationURL)
+            throw error
+        }
+    }
+
+    private static func decryptStreamBlob(
+        from handle: FileHandle,
+        relativePath: String,
+        key: SymmetricKey,
+        onPlaintext: (Data) throws -> Void
+    ) throws {
+        let magic = try readExact(from: handle, maxBytes: streamBlobMagic.count)
+        guard magic == streamBlobMagic else {
+            throw VaultError.decryptionFailed
+        }
+        var index = 0
+        var sawFinal = false
+        let maxCipherLen = streamBlobChunkSize + 28
+        while true {
+            let header = try readExact(from: handle, maxBytes: 5)
+            if header.isEmpty { break }
+            if sawFinal { throw VaultError.decryptionFailed }
+            guard header.count == 5 else { throw VaultError.decryptionFailed }
+            let i = header.startIndex
+            let len = (Int(header[i]) << 24) | (Int(header[i + 1]) << 16) | (Int(header[i + 2]) << 8) | Int(header[i + 3])
+            let isFinalByte = header[i + 4]
+            guard (isFinalByte == 0 || isFinalByte == 1), len >= 28, len <= maxCipherLen else {
+                throw VaultError.decryptionFailed
+            }
+            let cipher = try readExact(from: handle, maxBytes: len)
+            guard cipher.count == len else { throw VaultError.decryptionFailed }
+            let isFinal = (isFinalByte == 1)
+            let aad = "easychat-blob-v2|\(relativePath)|\(index)|\(isFinal ? 1 : 0)"
+            let plain = try decrypt(cipher, key: key, aad: aad)
+            try onPlaintext(plain)
+            if isFinal { sawFinal = true }
+            index += 1
+        }
+        guard sawFinal else {
+            throw VaultError.decryptionFailed
+        }
+    }
+
+    private static func encodeChunkHeader(count: Int, isFinal: Bool) -> Data {
+        var d = Data(capacity: 5)
+        var be = UInt32(count).bigEndian
+        withUnsafeBytes(of: &be) { d.append(contentsOf: $0) }
+        d.append(isFinal ? 1 : 0)
+        return d
+    }
+
+    private static func readExact(from handle: FileHandle, maxBytes: Int) throws -> Data {
+        var out = Data()
+        while out.count < maxBytes {
+            guard let part = try handle.read(upToCount: maxBytes - out.count), !part.isEmpty else {
+                break
+            }
+            out.append(part)
+        }
+        return out
     }
 
     // MARK: - 本机存储统计与批量永久删除
@@ -328,8 +537,8 @@ public actor EncryptedVaultStore: LocalMessageStore {
         guard let identity = snapshot.identity else { return nil }
         var blobs: [String: String] = [:]
         for msg in snapshot.messages {
-            if let att = msg.content.attachment,
-               let data = try? readEncryptedAttachment(relativePath: att.localRelativePath) {
+            if let att = msg.content.attachment {
+                guard let data = try? readEncryptedAttachment(relativePath: att.localRelativePath) else { return nil }
                 blobs[att.localRelativePath] = data.base64EncodedString()
             }
         }
@@ -338,25 +547,46 @@ public actor EncryptedVaultStore: LocalMessageStore {
             contacts: snapshot.contacts,
             messages: snapshot.messages,
             lastAckedSeq: snapshot.lastAckedSeq,
+            signalStateData: snapshot.signalStateData,
             attachmentDataBase64: blobs
         )
     }
 
     public func importBackupPayload(_ payload: BackupArchivePayload) throws {
-        snapshot.identity = payload.identity
-        snapshot.contacts = payload.contacts
-        snapshot.messages = payload.messages
-        snapshot.lastAckedSeq = payload.lastAckedSeq
-
-        for (relPath, b64) in payload.attachmentDataBase64 {
-            if let data = Data(base64Encoded: b64) {
-                let key = try requireKey()
-                let url = attachmentsDirectory.appendingPathComponent(relPath)
-                let cipher = try Self.encrypt(data, key: key, aad: "easychat-blob|\(relPath)")
-                try cipher.write(to: url, options: .atomic)
-            }
+        guard payload.schemaVersion == 2, let state = payload.signalStateData, !state.isEmpty else {
+            throw VaultError.decryptionFailed
         }
-        try persistIndex()
+        let referenced = Set(payload.messages.compactMap { $0.content.attachment?.localRelativePath })
+        guard referenced == Set(payload.attachmentDataBase64.keys) else { throw VaultError.attachmentNotFound }
+        let previous = snapshot
+        let previousDirectory = attachmentsDirectory
+        let generation = UUID()
+        let staging = baseDirectory.appendingPathComponent(generation.uuidString, isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: staging, withIntermediateDirectories: false)
+        do {
+            let key = try requireKey()
+            for (relPath, b64) in payload.attachmentDataBase64 {
+                guard relPath.hasSuffix(".ecblob"), !relPath.contains("/"), !relPath.contains(".."),
+                      let data = Data(base64Encoded: b64) else { throw VaultError.invalidPath }
+                let cipher = try Self.encrypt(data, key: key, aad: "easychat-blob|\(relPath)")
+                try cipher.write(to: staging.appendingPathComponent(relPath), options: .atomic)
+            }
+            snapshot.identity = payload.identity
+            snapshot.contacts = payload.contacts
+            snapshot.messages = payload.messages
+            snapshot.lastAckedSeq = payload.lastAckedSeq
+            snapshot.signalStateData = state
+            snapshot.ratchetSnapshotsData = nil
+            snapshot.attachmentGeneration = generation
+            try persistIndex()
+        } catch {
+            snapshot = previous
+            try? fm.removeItem(at: staging)
+            throw error
+        }
+        attachmentsDirectory = staging
+        try? fm.removeItem(at: previousDirectory)
     }
 
     // MARK: - LocalMessageStore 协议实现

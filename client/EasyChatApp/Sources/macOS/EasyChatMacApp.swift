@@ -18,7 +18,7 @@ struct EasyChatMacApp: App {
         }
         .defaultSize(width: 1280, height: 840)
         .commands {
-            CommandGroup(after: .newItem) {
+            CommandGroup(replacing: .newItem) {
                 Button("添加联系人…") {
                     guard store.identitySecrets != nil else { return }
                     store.activeSheet = .addContact
@@ -114,7 +114,7 @@ private struct RootMacView: View {
         }
         .toolbar {
             if store.identitySecrets != nil {
-                ToolbarItemGroup(placement: .automatic) {
+                ToolbarItem(placement: .automatic) {
                     Button {
                         store.activeSheet = .storageSettings
                     } label: {
@@ -129,7 +129,9 @@ private struct RootMacView: View {
                     .buttonStyle(.plain)
                     .help("打开本机存储与中转节点设置 (⌘,)")
                     .accessibilityLabel("中转节点与本机存储设置")
+                }
 
+                ToolbarItemGroup(placement: .automatic) {
                     Button {
                         store.toggleColorScheme(current: scheme)
                     } label: {

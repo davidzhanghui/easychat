@@ -307,6 +307,12 @@ public struct StorageSettingsView: View {
                 legendDot(color: EasyChatTheme.tertiary(scheme), title: "文档/文本 \(formatByteSize(totalDocAndTextBytes))")
             }
 
+            if store.vaultStats.totalBytes > totalVisualMediaBytes + totalAudioBytes + totalDocAndTextBytes {
+                Text("总占用含本地加密索引与 Signal 密钥状态")
+                    .font(.caption2)
+                    .foregroundStyle(EasyChatTheme.textSecondary(scheme).opacity(0.85))
+            }
+
             Text("路径：\(store.vaultStats.vaultPathDisplay)")
                 .font(.caption2.monospaced())
                 .foregroundStyle(EasyChatTheme.textSecondary(scheme))

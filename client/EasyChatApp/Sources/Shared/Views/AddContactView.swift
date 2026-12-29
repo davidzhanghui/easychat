@@ -47,10 +47,11 @@ public struct AddContactView: View {
                     #if os(macOS)
                     HStack(alignment: .top, spacing: 18) {
                         myPairingCodeCard
-                            .frame(maxWidth: .infinity)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                         peerPairingCard
-                            .frame(maxWidth: .infinity)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     }
+                    .fixedSize(horizontal: false, vertical: true)
                     #else
                     myPairingCodeCard
                     peerPairingCard
@@ -208,6 +209,7 @@ public struct AddContactView: View {
                 .multilineTextAlignment(.center)
         }
         .padding(18)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(EasyChatTheme.card(scheme), in: RoundedRectangle(cornerRadius: EasyChatTheme.cardRadius))
         .overlay(RoundedRectangle(cornerRadius: EasyChatTheme.cardRadius).stroke(EasyChatTheme.outline(scheme), lineWidth: 1))
     }
@@ -326,6 +328,7 @@ public struct AddContactView: View {
             .disabled(!canPair)
         }
         .padding(18)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(EasyChatTheme.card(scheme), in: RoundedRectangle(cornerRadius: EasyChatTheme.cardRadius))
         .overlay(RoundedRectangle(cornerRadius: EasyChatTheme.cardRadius).stroke(EasyChatTheme.outline(scheme), lineWidth: 1))
     }

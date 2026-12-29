@@ -417,60 +417,67 @@ public struct ChatRoomView: View {
                 }
             }
 
-            Menu {
-                Button {
-                    isInputFocused = false
-                    dismissKeyboard()
-                    #if os(iOS)
-                    showPhotoPicker = true
-                    #else
-                    importKind = .image
-                    showFileImporter = true
-                    #endif
-                } label: {
-                    Label("发送图片", systemImage: "photo")
-                }
-
-                Button {
-                    isInputFocused = false
-                    dismissKeyboard()
-                    #if os(iOS)
-                    showVideoPicker = true
-                    #else
-                    importKind = .video
-                    showFileImporter = true
-                    #endif
-                } label: {
-                    Label("发送视频（≤ 200 MB）", systemImage: "video")
-                }
-
-                Button {
-                    isInputFocused = false
-                    dismissKeyboard()
-                    importKind = .document
-                    showFileImporter = true
-                } label: {
-                    Label("发送文件（PDF / Office / MD）", systemImage: "doc.text")
-                }
-            } label: {
-                Image(systemName: "paperclip")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(EasyChatTheme.textSecondary(scheme))
-                    #if os(iOS)
-                    .frame(width: 36, height: 36)
-                    .background(EasyChatTheme.surface(scheme), in: Circle())
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-                    #else
+            ZStack {
+                #if os(macOS)
+                Circle()
+                    .fill(EasyChatTheme.surface(scheme))
                     .frame(width: 34, height: 34)
-                    .background(EasyChatTheme.surface(scheme), in: Circle())
-                    #endif
+                #endif
+                Menu {
+                    Button {
+                        isInputFocused = false
+                        dismissKeyboard()
+                        #if os(iOS)
+                        showPhotoPicker = true
+                        #else
+                        importKind = .image
+                        showFileImporter = true
+                        #endif
+                    } label: {
+                        Label("发送图片", systemImage: "photo")
+                    }
+
+                    Button {
+                        isInputFocused = false
+                        dismissKeyboard()
+                        #if os(iOS)
+                        showVideoPicker = true
+                        #else
+                        importKind = .video
+                        showFileImporter = true
+                        #endif
+                    } label: {
+                        Label("发送视频（≤ 200 MB）", systemImage: "video")
+                    }
+
+                    Button {
+                        isInputFocused = false
+                        dismissKeyboard()
+                        importKind = .document
+                        showFileImporter = true
+                    } label: {
+                        Label("发送文件（PDF / Office / MD）", systemImage: "doc.text")
+                    }
+                } label: {
+                    Image(systemName: "paperclip")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+                        #if os(iOS)
+                        .frame(width: 36, height: 36)
+                        .background(EasyChatTheme.surface(scheme), in: Circle())
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                        #else
+                        .frame(width: 34, height: 34)
+                        .contentShape(Circle())
+                        #endif
+                }
+                .menuIndicator(.hidden)
+                #if os(macOS)
+                .menuStyle(.borderlessButton)
+                .frame(width: 34, height: 34)
+                #endif
             }
-            .menuIndicator(.hidden)
-            #if os(macOS)
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            #endif
             .accessibilityLabel("添加图片、视频或文档附件")
             .help("发送图片、视频或文档")
 

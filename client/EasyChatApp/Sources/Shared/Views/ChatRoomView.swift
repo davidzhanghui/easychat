@@ -3,6 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 #if os(iOS)
+import AVFoundation
 import PhotosUI
 import UIKit
 #else
@@ -19,14 +20,18 @@ public struct ChatRoomView: View {
     var isDesktop: Bool = false
     var onBack: (() -> Void)? = nil
 
+    #if os(macOS)
     @State private var draftText: String = ""
+    @FocusState private var isInputFocused: Bool
+    #endif
     @State private var showStorageDetail = false
     @State private var copiedFingerprint = false
     @State private var showFileImporter = false
     @State private var importKind: MediaKind = .document
     @State private var pendingDeleteMessage: ChatMessage?
-    @FocusState private var isInputFocused: Bool
     #if os(iOS)
+    @State private var mode: ComposerMode = .idle
+    @State private var showCamera = false
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var selectedVideoItem: PhotosPickerItem?
     @State private var showPhotoPicker = false
@@ -47,9 +52,12 @@ public struct ChatRoomView: View {
         self.onBack = onBack
     }
 
+    #if os(macOS)
     private var hasDraftText: Bool {
         !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+
+    #endif
 
     public var body: some View {
         VStack(spacing: 0) {
@@ -65,10 +73,17 @@ public struct ChatRoomView: View {
 
             Divider().overlay(EasyChatTheme.outline(scheme))
 
+            #if os(iOS)
+            MobileComposer(mode: $mode, store: store, conversationID: contact.mailboxID,
+                           pick: pickAttachment, sendVoice: stopAndSendVoiceRecording)
+            #else
             composerArea
+            #endif
         }
         .background(EasyChatTheme.background(scheme))
-        .keyboardDismissToolbar()
+        #if os(iOS)
+        .ignoresSafeArea(.keyboard, edges: mode == .attachments || mode == .emoji ? .bottom : [])
+        #endif
         .fileImporter(
             isPresented: $showFileImporter,
             allowedContentTypes: allowedTypes(for: importKind),
@@ -78,6 +93,10 @@ public struct ChatRoomView: View {
             Task { await handlePickedFile(url: url, kind: importKind) }
         }
         #if os(iOS)
+        .fullScreenCover(isPresented: $showCamera) {
+            ChatCamera(captured: handleCapture)
+                .ignoresSafeArea()
+        }
         .photosPicker(
             isPresented: $showPhotoPicker,
             selection: $selectedPhotoItem,
@@ -135,7 +154,7 @@ public struct ChatRoomView: View {
                         .fill(store.nodeStatus.isReachable ? EasyChatTheme.sage(scheme) : EasyChatTheme.textSecondary(scheme).opacity(0.5))
                         .frame(width: 6, height: 6)
                         .accessibilityHidden(true)
-                    Text(store.nodeStatus.isReachable ? "端到端加密中转 · 仅存本机" : "离线浏览 · 仅存本机")
+                    Text(store.nodeStatus.isReachable ? "端到端加密 · 仅存本机" : "离线 · 仅存本机")
                         .font(.caption2)
                         .foregroundStyle(store.nodeStatus.isReachable ? EasyChatTheme.sage(scheme) : EasyChatTheme.textSecondary(scheme))
                         .lineLimit(1)
@@ -231,7 +250,7 @@ public struct ChatRoomView: View {
                             HStack(spacing: 5) {
                                 Image(systemName: "lock.fill")
                                     .font(.caption2)
-                                Text("端到端加密已就绪 · 消息经服务端瞬时中转后仅存本机")
+                                Text("端到端加密 · 签收后服务端不留存")
                                     .font(.caption2)
                             }
                             .foregroundStyle(EasyChatTheme.textSecondary(scheme))
@@ -247,6 +266,21 @@ public struct ChatRoomView: View {
                         }
                         .frame(maxWidth: .infinity)
                     } else {
+                        // 会话顶部仅保留一次温和的隐私提示，不打断中间阅读流
+                        HStack(spacing: 5) {
+                            Image(systemName: "lock.fill")
+                                .font(.caption2)
+                            Text("端到端加密 · 签收后服务端不留存")
+                                .font(.caption2)
+                        }
+                        .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(EasyChatTheme.surface(scheme), in: Capsule())
+                        .overlay(Capsule().stroke(EasyChatTheme.outline(scheme).opacity(0.6), lineWidth: 0.75))
+                        .padding(.top, 12)
+                        .padding(.bottom, 4)
+
                         let messages = store.activeMessages
                         ForEach(Array(messages.enumerated()), id: \.element.msgID) { idx, message in
                             let prev = idx > 0 ? messages[idx - 1] : nil
@@ -258,19 +292,14 @@ public struct ChatRoomView: View {
                             }()
 
                             if showDatePill {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "lock.fill")
-                                        .font(.caption2)
-                                    Text("\(EasyChatTimeFormat.roomHeaderDate(message.createdAt)) · 消息经服务端中转后已清除")
-                                        .font(.caption2.monospacedDigit())
-                                }
-                                .foregroundStyle(EasyChatTheme.textSecondary(scheme))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 5)
-                                .background(EasyChatTheme.surface(scheme), in: Capsule())
-                                .overlay(Capsule().stroke(EasyChatTheme.outline(scheme).opacity(0.6), lineWidth: 0.75))
-                                .padding(.top, idx == 0 ? 12 : 16)
-                                .padding(.bottom, 8)
+                                Text(EasyChatTimeFormat.roomHeaderDate(message.createdAt))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(EasyChatTheme.surface(scheme).opacity(0.85), in: Capsule())
+                                    .padding(.top, idx == 0 ? 6 : 16)
+                                    .padding(.bottom, 6)
                             }
 
                             messageBubble(message)
@@ -283,11 +312,20 @@ public struct ChatRoomView: View {
                 .padding(.bottom, 16)
                 .frame(maxWidth: .infinity, alignment: .top)
                 .contentShape(Rectangle())
-                .onTapGesture {
-                    isInputFocused = false
-                    dismissKeyboard()
+                #if os(macOS)
+                .onTapGesture { isInputFocused = false }
+                #endif
+            }
+            #if os(iOS)
+            .simultaneousGesture(TapGesture().onEnded {
+                if mode != .voice { mode = .idle }
+            })
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in
+                if mode != .idle, let id = store.activeMessages.last?.msgID {
+                    proxy.scrollTo(id, anchor: .bottom)
                 }
             }
+            #endif
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: store.activeMessages.count) { _, _ in
                 if let lastID = store.activeMessages.last?.msgID {
@@ -311,6 +349,7 @@ public struct ChatRoomView: View {
 
     // MARK: - 底部输入栏（支持多行输入 + 独立录音控制条 + 桌面格式提示）
 
+    #if os(macOS)
     private var composerArea: some View {
         VStack(spacing: 6) {
             if store.voiceRecorder.isRecording {
@@ -392,7 +431,7 @@ public struct ChatRoomView: View {
             }
 
             TextField(
-                isDesktop ? "输入端到端加密消息（回车发送）…" : "输入消息（支持图片、视频与文档）…",
+                "输入端到端加密消息（回车发送）…",
                 text: $draftText,
                 axis: .vertical
             )
@@ -418,21 +457,15 @@ public struct ChatRoomView: View {
             }
 
             ZStack {
-                #if os(macOS)
                 Circle()
                     .fill(EasyChatTheme.surface(scheme))
                     .frame(width: 34, height: 34)
-                #endif
                 Menu {
                     Button {
                         isInputFocused = false
                         dismissKeyboard()
-                        #if os(iOS)
-                        showPhotoPicker = true
-                        #else
                         importKind = .image
                         showFileImporter = true
-                        #endif
                     } label: {
                         Label("发送图片", systemImage: "photo")
                     }
@@ -440,12 +473,8 @@ public struct ChatRoomView: View {
                     Button {
                         isInputFocused = false
                         dismissKeyboard()
-                        #if os(iOS)
-                        showVideoPicker = true
-                        #else
                         importKind = .video
                         showFileImporter = true
-                        #endif
                     } label: {
                         Label("发送视频（≤ 200 MB）", systemImage: "video")
                     }
@@ -462,21 +491,12 @@ public struct ChatRoomView: View {
                     Image(systemName: "paperclip")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(EasyChatTheme.textSecondary(scheme))
-                        #if os(iOS)
-                        .frame(width: 36, height: 36)
-                        .background(EasyChatTheme.surface(scheme), in: Circle())
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
-                        #else
                         .frame(width: 34, height: 34)
                         .contentShape(Circle())
-                        #endif
                 }
                 .menuIndicator(.hidden)
-                #if os(macOS)
                 .menuStyle(.borderlessButton)
                 .frame(width: 34, height: 34)
-                #endif
             }
             .accessibilityLabel("添加图片、视频或文档附件")
             .help("发送图片、视频或文档")
@@ -487,21 +507,11 @@ public struct ChatRoomView: View {
                 Image(systemName: "arrow.up")
                     .font(.system(size: 15, weight: .bold))
                     .foregroundStyle(hasDraftText ? EasyChatTheme.onPrimaryContainer(scheme) : EasyChatTheme.textSecondary(scheme))
-                    #if os(iOS)
-                    .frame(width: 38, height: 38)
-                    .background(
-                        hasDraftText ? EasyChatTheme.primaryContainer(scheme) : EasyChatTheme.surfaceHigh(scheme),
-                        in: Circle()
-                    )
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-                    #else
                     .frame(width: 36, height: 36)
                     .background(
                         hasDraftText ? EasyChatTheme.primaryContainer(scheme) : EasyChatTheme.surfaceHigh(scheme),
                         in: Circle()
                     )
-                    #endif
             }
             .buttonStyle(.plain)
             .disabled(!hasDraftText)
@@ -509,6 +519,8 @@ public struct ChatRoomView: View {
             .help("发送消息")
         }
     }
+
+    #endif
 
     // MARK: - 气泡渲染
 
@@ -575,10 +587,6 @@ public struct ChatRoomView: View {
                                         : EasyChatTheme.textSecondary(scheme)
                                 )
                         }
-                    } else {
-                        Text("· 已存本机")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(EasyChatTheme.sage(scheme))
                     }
                 }
             }
@@ -665,6 +673,7 @@ public struct ChatRoomView: View {
 
     // MARK: - 交互动作
 
+    #if os(macOS)
     private func sendDraft() {
         let text = draftText
         draftText = ""
@@ -679,9 +688,12 @@ public struct ChatRoomView: View {
         }
     }
 
+    #endif
+
     private func stopAndSendVoiceRecording() {
         if let result = store.voiceRecorder.stopRecording() {
             Task {
+                guard store.selectedConversationID == contact.mailboxID else { return }
                 await store.sendAttachment(
                     data: result.data,
                     fileName: "voice-\(Int(Date().timeIntervalSince1970)).m4a",
@@ -690,6 +702,8 @@ public struct ChatRoomView: View {
                     duration: result.duration
                 )
             }
+        } else {
+            store.errorBanner = "录音中断或无法读取，请重新录制。"
         }
     }
 
@@ -703,6 +717,7 @@ public struct ChatRoomView: View {
     }
 
     private func handlePickedFile(url: URL, kind: MediaKind) async {
+        guard store.selectedConversationID == contact.mailboxID else { return }
         let secured = url.startAccessingSecurityScopedResource()
         defer { if secured { url.stopAccessingSecurityScopedResource() } }
         let utType = UTType(filenameExtension: url.pathExtension)
@@ -730,6 +745,49 @@ public struct ChatRoomView: View {
     }
 
     #if os(iOS)
+    private func pickAttachment(_ item: ComposerAttachment) {
+        switch item {
+        case .photo: showPhotoPicker = true
+        case .video: showVideoPicker = true
+        case .file:
+            importKind = .document
+            showFileImporter = true
+        case .camera:
+            guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+                store.errorBanner = "当前设备无法使用相机"
+                return
+            }
+            Task {
+                guard await AVCaptureDevice.requestAccess(for: .video) else {
+                    store.errorBanner = "请在系统设置中允许轻聊使用相机。"
+                    return
+                }
+                if store.selectedConversationID == contact.mailboxID { showCamera = true }
+            }
+        }
+    }
+
+    private func handleCapture(image: UIImage?, movieURL: URL?) {
+        if let movieURL {
+            do {
+                let movie = try PickedMovieFile.copy(from: movieURL)
+                Task { await sendPickedMovie(movie) }
+            } catch MediaQuotaError.quotaExceeded {
+                store.errorBanner = "视频超出上限（最大 \(formatByteSize(MediaKind.video.maxAllowedBytes))）"
+            } catch {
+                store.errorBanner = "读取拍摄视频失败：\(error.localizedDescription)"
+            }
+        } else if let data = image?.jpegData(compressionQuality: 0.92) {
+            Task {
+                guard store.selectedConversationID == contact.mailboxID else { return }
+                await store.sendAttachment(data: data, fileName: "IMG-\(Int(Date().timeIntervalSince1970)).jpg",
+                                           mimeType: "image/jpeg", kind: .image)
+            }
+        } else {
+            store.errorBanner = "无法读取拍摄内容"
+        }
+    }
+
     private func handlePickedPhotoItem(_ item: PhotosPickerItem) async {
         defer { selectedPhotoItem = nil }
         do {
@@ -737,6 +795,7 @@ public struct ChatRoomView: View {
                 store.errorBanner = "读取相册图片失败"
                 return
             }
+            guard store.selectedConversationID == contact.mailboxID else { return }
             let contentType = item.supportedContentTypes.first
             let ext: String
             let mimeType: String
@@ -780,36 +839,35 @@ public struct ChatRoomView: View {
                 store.errorBanner = "读取相册视频失败"
                 return
             }
-            defer { try? FileManager.default.removeItem(at: movie.url) }
-
-            let attrs = try? FileManager.default.attributesOfItem(atPath: movie.url.path)
-            if let fileSize = attrs?[.size] as? NSNumber,
-               fileSize.int64Value > MediaKind.video.maxAllowedBytes {
-                store.errorBanner = "视频超出上限（最大 \(formatByteSize(MediaKind.video.maxAllowedBytes))）"
-                return
-            }
-
-            let ext = movie.url.pathExtension.isEmpty ? "mov" : movie.url.pathExtension.lowercased()
-            let mimeType = UTType(filenameExtension: ext)?.preferredMIMEType ?? "video/quicktime"
-            let fileName = "VID-\(Int(Date().timeIntervalSince1970)).\(ext)"
-            await store.sendAttachment(
-                fileURL: movie.url,
-                fileName: fileName,
-                mimeType: mimeType,
-                kind: .video
-            )
+            await sendPickedMovie(movie)
+        } catch MediaQuotaError.quotaExceeded {
+            store.errorBanner = "视频超出上限（最大 \(formatByteSize(MediaKind.video.maxAllowedBytes))）"
         } catch {
             store.errorBanner = "读取相册视频失败：\(error.localizedDescription)"
         }
+    }
+
+    private func sendPickedMovie(_ movie: PickedMovieFile) async {
+        defer { try? FileManager.default.removeItem(at: movie.url) }
+
+        guard store.selectedConversationID == contact.mailboxID else { return }
+        let ext = movie.url.pathExtension.isEmpty ? "mov" : movie.url.pathExtension.lowercased()
+        let mimeType = UTType(filenameExtension: ext)?.preferredMIMEType ?? "video/quicktime"
+        let fileName = "VID-\(Int(Date().timeIntervalSince1970)).\(ext)"
+        await store.sendAttachment(
+            fileURL: movie.url,
+            fileName: fileName,
+            mimeType: mimeType,
+            kind: .video
+        )
     }
     #endif
 
     private func deliveryLabel(_ state: MessageDeliveryState) -> String {
         switch state {
-        case .pending: return "等待发送"
-        case .sending: return "加密发送中"
-        case .relayAccepted: return "已送中转"
-        case .delivered: return "对方已存本地"
+        case .pending, .sending: return "发送中…"
+        case .relayAccepted: return "已发送"
+        case .delivered: return "已送达"
         case .failed: return "发送失败"
         }
     }
@@ -895,12 +953,12 @@ private struct ImageMessageBubble: View {
                         .clipped()
 
                     HStack(spacing: 6) {
-                        Image(systemName: "checkmark.circle.fill")
+                        Image(systemName: "photo")
                             .font(.caption2)
-                            .foregroundStyle(EasyChatTheme.sage(scheme))
-                        Text("原图已存本机")
+                            .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+                        Text("原图")
                             .font(.caption2.weight(.medium))
-                            .foregroundStyle(EasyChatTheme.sage(scheme))
+                            .foregroundStyle(EasyChatTheme.textSecondary(scheme))
                         Spacer(minLength: 4)
                         Text(formatByteSize(record.sizeBytes))
                             .font(.caption2.monospacedDigit())
@@ -1019,8 +1077,8 @@ private struct VideoMessageBubble: View {
                     HStack(spacing: 6) {
                         Image(systemName: "video.fill")
                             .font(.caption2)
-                            .foregroundStyle(EasyChatTheme.sage(scheme))
-                        Text("\(record.fileName) · 已存本机")
+                            .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+                        Text(record.fileName)
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(EasyChatTheme.textPrimary(scheme))
                             .lineLimit(1)
@@ -1125,7 +1183,7 @@ private struct DocumentMessageBubble: View {
                     .lineLimit(2)
                     .truncationMode(.middle)
                     .multilineTextAlignment(.leading)
-                Text("\(formatByteSize(record.sizeBytes)) · \(meta.label) · 已存本机")
+                Text("\(formatByteSize(record.sizeBytes)) · \(meta.label)")
                     .font(.caption2.monospacedDigit())
                     .opacity(0.85)
                     .lineLimit(1)
@@ -1204,15 +1262,18 @@ private struct PickedMovieFile: Transferable, Sendable {
         FileRepresentation(contentType: .movie) { movie in
             SentTransferredFile(movie.url)
         } importing: { received in
-            let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
-            let dest = FileManager.default.temporaryDirectory
-                .appendingPathComponent("easychat-pick-\(UUID().uuidString).\(ext)")
-            if FileManager.default.fileExists(atPath: dest.path) {
-                try FileManager.default.removeItem(at: dest)
-            }
-            try FileManager.default.copyItem(at: received.file, to: dest)
-            return Self(url: dest)
+            try Self.copy(from: received.file)
         }
+    }
+
+    static func copy(from source: URL) throws -> Self {
+        let size = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        _ = try validateMediaQuota(kind: .video, sizeBytes: Int64(size))
+        let ext = source.pathExtension.isEmpty ? "mov" : source.pathExtension
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent("easychat-pick-\(UUID().uuidString).\(ext)")
+        try FileManager.default.copyItem(at: source, to: dest)
+        return Self(url: dest)
     }
 }
 #endif

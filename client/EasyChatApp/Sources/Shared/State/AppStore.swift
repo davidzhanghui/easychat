@@ -160,7 +160,7 @@ public final class AppStore {
             self.hasUploadedPreKeys = false
             await relayClient.configure(baseURLString: serverURLInput, identity: secrets, pinnedCertSHA256: pinnedCertSHA256Input)
             await refreshFromVault()
-            statusBanner = "已在本机生成加密身份（Signal PQXDH），服务端不留存账号信息"
+            statusBanner = "已在本机生成加密身份，服务端不留存账号信息"
             await checkRelayHealth()
             await connectAndSyncIfReachable()
         } catch {
@@ -242,9 +242,8 @@ public final class AppStore {
                 messageType: cipher.type,
                 ciphertext: cipher.body
             )
-            let ack = try await relayClient.sendEnvelope(env, deliveryToken: contact.deliveryToken)
+            _ = try await relayClient.sendEnvelope(env, deliveryToken: contact.deliveryToken)
             try await vault.updateChatMessageState(msgID: msgID, state: .relayAccepted)
-            statusBanner = "已加密送达中转（序号 #\(ack.inboxSeq)）"
             await refreshFromVault()
         } catch {
             try? await vault.updateChatMessageState(msgID: msgID, state: .failed)
@@ -276,9 +275,9 @@ public final class AppStore {
                 messageType: cipher.type,
                 ciphertext: cipher.body
             )
-            let ack = try await relayClient.sendEnvelope(env, deliveryToken: contact.deliveryToken)
+            _ = try await relayClient.sendEnvelope(env, deliveryToken: contact.deliveryToken)
             try await vault.updateChatMessageState(msgID: message.msgID, state: .relayAccepted)
-            statusBanner = "已重发并加密送达中转（序号 #\(ack.inboxSeq)）"
+            statusBanner = "消息已重新发送"
             await refreshFromVault()
         } catch {
             try? await vault.updateChatMessageState(msgID: message.msgID, state: .failed)
@@ -411,9 +410,8 @@ public final class AppStore {
                 attachmentKey: completeResp.object_key,
                 attachmentClaimToken: claimToken
             )
-            let ack = try await relayClient.sendEnvelope(env, deliveryToken: contact.deliveryToken)
+            _ = try await relayClient.sendEnvelope(env, deliveryToken: contact.deliveryToken)
             try await vault.updateChatMessageState(msgID: msgID, state: .relayAccepted)
-            statusBanner = "已加密直传 R2 并送达中转（\(completedParts.count) 片 · 序号 #\(ack.inboxSeq)）"
             await refreshFromVault()
         } catch MediaQuotaError.quotaExceeded(let mediaKind, _, let maxAllowed) {
             let label = mediaKind == .video ? "视频" : "非视频文件"

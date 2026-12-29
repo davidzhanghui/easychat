@@ -1,5 +1,6 @@
 import EasyChatDomain
 import SwiftUI
+import UIKit
 
 @main
 struct EasyChatIOSApp: App {
@@ -44,9 +45,21 @@ private struct RootIOSView: View {
                                 path.append(contact.mailboxID)
                             }
                         }
+                        .toolbar(.hidden, for: .navigationBar)
                         .navigationDestination(for: String.self) { mailboxID in
                             if let contact = store.contacts.first(where: { $0.mailboxID == mailboxID }) {
-                                ChatRoomView(store: store, contact: contact, showBackButton: false)
+                                ChatRoomView(
+                                    store: store,
+                                    contact: contact,
+                                    showBackButton: true,
+                                    onBack: {
+                                        if !path.isEmpty {
+                                            path.removeLast()
+                                        }
+                                    }
+                                )
+                                .toolbar(.hidden, for: .navigationBar)
+                                .background(EnableInteractivePopGesture())
                             }
                         }
                     }
@@ -76,6 +89,23 @@ private struct RootIOSView: View {
             Button("确定", role: .cancel) { store.errorBanner = nil }
         } message: {
             Text(store.errorBanner ?? "")
+        }
+    }
+}
+
+/// 在隐藏系统导航栏、使用自定义单行顶栏的同时，保留 iOS 原生左边缘右滑返回手势。
+private struct EnableInteractivePopGesture: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> PopGestureHostController {
+        PopGestureHostController()
+    }
+
+    func updateUIViewController(_ uiViewController: PopGestureHostController, context: Context) {}
+
+    final class PopGestureHostController: UIViewController {
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            navigationController?.interactivePopGestureRecognizer?.isEnabled = true
+            navigationController?.interactivePopGestureRecognizer?.delegate = nil
         }
     }
 }

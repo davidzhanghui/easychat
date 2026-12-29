@@ -54,7 +54,7 @@
 
 - 严禁提交合并冲突标记、`*.p12`、`*.pem`、`*.key`、`*.mobileprovision`、`.env`（排除 `.env.example`）、`*.db*`、`*.sqlite*`、`*.ecbk`、`*.rnbk`、`.DS_Store`、`.commandcode`。
 - 严禁在 `server/` 与 `client/` 源码中硬编码 `/Users/<name>/` 本机路径。
-- 严禁提交超过 2 MB 的大文件。
+- 严禁提交超过 2 MB 的大文件（`docs/assets/*-promo.mp4` 宣传视频上限 15 MB 除外）。
 
 ## 4. 质量门禁与常用命令
 

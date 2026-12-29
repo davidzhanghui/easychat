@@ -1,0 +1,1029 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>轻聊 EasyChat — 签收即销毁的端到端加密 1 对 1 私聊（iOS &amp; macOS）</title>
+  <meta name="description" content="EasyChat（轻聊）是一款开源、端到端加密（Signal libsignal v0.110.0）、服务端零长期留存的 1 对 1 原生聊天应用。支持 iOS 17+ 与 macOS 14+，Go + SQLite WAL 盲化中转最长暂存 48 小时，签收即物理销毁，200 MB 视频 10 MB 分片 AEAD 直传 Cloudflare R2。" />
+  <meta name="keywords" content="EasyChat, 轻聊, E2EE, 端到端加密, Signal Protocol, libsignal, 零留存, iOS, macOS, SwiftUI, Go, SQLite WAL, Cloudflare R2, 开源聊天" />
+  <meta name="author" content="David (@davidzhanghui)" />
+  <meta name="robots" content="index, follow" />
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#FCF9F4" />
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#131411" />
+  <link rel="canonical" href="https://davidzhanghui.github.io/easychat/" />
+  <link rel="alternate" hreflang="zh-CN" href="https://davidzhanghui.github.io/easychat/" />
+  <link rel="alternate" hreflang="en" href="https://davidzhanghui.github.io/easychat/?lang=en" />
+  <link rel="alternate" hreflang="x-default" href="https://davidzhanghui.github.io/easychat/" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="EasyChat · 轻聊" />
+  <meta property="og:title" content="轻聊 EasyChat — 签收即销毁的端到端私密聊天" />
+  <meta property="og:description" content="iOS 17+ &amp; macOS 14+ 原生 SwiftUI · Signal libsignal v0.110.0 · 服务端 0 B 长期留存 · 200 MB 视频 10 MB 分片直传 R2 · MIT 开源。" />
+  <meta property="og:url" content="https://davidzhanghui.github.io/easychat/" />
+  <meta property="og:image" content="https://davidzhanghui.github.io/easychat/assets/covers/cover-16x9.png" />
+  <meta property="og:image:width" content="1920" />
+  <meta property="og:image:height" content="1080" />
+  <meta property="og:image:alt" content="EasyChat 轻聊 — iOS 与 macOS 端到端加密零留存私聊应用" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="轻聊 EasyChat — Zero-Retention E2EE Chat" />
+  <meta name="twitter:description" content="End-to-end encrypted, zero-retention 1-on-1 private chat for iOS &amp; macOS powered by Signal Protocol and Go + SQLite WAL." />
+  <meta name="twitter:image" content="https://davidzhanghui.github.io/easychat/assets/covers/cover-16x9.png" />
+  <link rel="icon" type="image/svg+xml" href="assets/app-icon.svg" />
+  <link rel="apple-touch-icon" href="assets/app-icon.png" />
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "EasyChat (轻聊)",
+    "applicationCategory": "CommunicationApplication",
+    "operatingSystem": "iOS 17+, macOS 14+",
+    "license": "https://opensource.org/licenses/MIT",
+    "url": "https://davidzhanghui.github.io/easychat/",
+    "downloadUrl": "https://github.com/davidzhanghui/easychat",
+    "image": "https://davidzhanghui.github.io/easychat/assets/covers/cover-16x9.png",
+    "description": "End-to-end encrypted, zero-retention 1-on-1 private chat for iOS & macOS powered by Signal Protocol (libsignal v0.110.0) and a Go + SQLite WAL blind relay with 48h max TTL.",
+    "author": { "@type": "Person", "name": "David Zhang", "url": "https://github.com/davidzhanghui" },
+    "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+    "featureList": [
+      "Signal Protocol (libsignal v0.110.0) X3DH & Double Ratchet",
+      "Zero server retention with immediate physical deletion on ClientAck",
+      "Hard 48-hour offline TTL limit enforced at startup",
+      "10 MB chunked AES-256-GCM streaming direct to Cloudflare R2 (200 MB video / 50 MB files)",
+      "Mutual QR pairing and symmetric 16-digit safety numbers",
+      "Independent iOS & macOS identities with LAN migration and .ecbk encrypted backups"
+    ]
+  }
+  </script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "FAQPage",
+    "mainEntity": [
+      {
+        "@type": "Question",
+        "name": "服务端真的不保留聊天记录和用户档案吗？",
+        "acceptedAnswer": { "@type": "Answer", "text": "是的。服务端仅以 SQLite WAL 作为临时密文信箱（硬上限 48 小时），没有用户表、好友表或明文字段。接收端原子落盘并发回 ClientAck 后，服务端立刻物理 DELETE 密文行并删除关联的 R2 临时分片。" }
+      },
+      {
+        "@type": "Question",
+        "name": "为什么 iPhone 和 macOS 不支持云端同步同一账号？",
+        "acceptedAnswer": { "@type": "Answer", "text": "为坚持最小暴露面与零留存边界，每台设备持有独立 Ed25519 身份与 Signal 单棘轮会话，不需要服务端维护多设备扇出队列。换机可通过局域网近场迁机或 .ecbk 口令加密备份包完成。" }
+      },
+      {
+        "@type": "Question",
+        "name": "弱网或断线时会不会丢消息？",
+        "acceptedAnswer": { "@type": "Answer", "text": "不会。发送端 Outbox 在收到 RelayAck 前持续幂等重试；服务端按 msg_id 唯一索引写入并分配严格递增的 inbox_seq；接收端重连后 PullSince 补拉，且仅在本地加密库事务落盘成功后才发送 ClientAck。" }
+      },
+      {
+        "@type": "Question",
+        "name": "200 MB 大视频会压垮低配 VPS 吗？",
+        "acceptedAnswer": { "@type": "Answer", "text": "不会。视频（上限 200 MB）与非视频文件（上限 50 MB）按固定 10 MB 切片执行 AES-256-GCM 流式加密，通过预签名 URL 直传 Cloudflare R2，全程不经过 Go 中转服务内存。" }
+      }
+    ]
+  }
+  </script>
+
+  <style>
+    :root {
+      --bg: #FCF9F4;
+      --surface-low: #F6F3EE;
+      --surface: #F0EDE9;
+      --surface-high: #EBE8E3;
+      --card: #FFFFFF;
+      --ink: #1C1C19;
+      --ink-2: #59413A;
+      --muted: #76645E;
+      --line: rgba(89, 65, 58, 0.14);
+      --line-strong: rgba(89, 65, 58, 0.25);
+      --primary: #9B2F00;
+      --primary-solid: #A83300;
+      --brand: #C2410C;
+      --on-primary: #FFFFFF;
+      --primary-soft: rgba(194, 65, 12, 0.10);
+      --sage: #3E6A00;
+      --sage-bg: #CBEF9A;
+      --sage-ink: #2D4F00;
+      --danger: #BA1A1A;
+      --danger-bg: #FFDAD6;
+      --nav-bg: rgba(252, 249, 244, 0.88);
+      --shadow-sm: 0 2px 10px rgba(28, 28, 25, 0.05);
+      --shadow-md: 0 18px 46px rgba(28, 28, 25, 0.09);
+      --shadow-lg: 0 28px 72px rgba(28, 28, 25, 0.14);
+      --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", system-ui, sans-serif;
+      --serif: Georgia, "Iowan Old Style", "Palatino Linotype", serif;
+      --mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+      --max: 1180px;
+      --radius: 20px;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #131411;
+      --surface-low: #1C1C19;
+      --surface: #20201D;
+      --surface-high: #2A2A27;
+      --card: #1C1C19;
+      --ink: #E5E2DD;
+      --ink-2: #C9B5AE;
+      --muted: #9E8F8A;
+      --line: rgba(229, 226, 221, 0.11);
+      --line-strong: rgba(229, 226, 221, 0.22);
+      --primary: #FFB59D;
+      --primary-solid: #C2410C;
+      --brand: #E86A33;
+      --on-primary: #FFFFFF;
+      --primary-soft: rgba(255, 181, 157, 0.13);
+      --sage: #A0D663;
+      --sage-bg: #2F4C0C;
+      --sage-ink: #BDF57D;
+      --danger: #FFB4AB;
+      --danger-bg: #541216;
+      --nav-bg: rgba(19, 20, 17, 0.86);
+      --shadow-sm: 0 2px 12px rgba(0, 0, 0, 0.28);
+      --shadow-md: 0 20px 48px rgba(0, 0, 0, 0.44);
+      --shadow-lg: 0 32px 76px rgba(0, 0, 0, 0.58);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; scroll-padding-top: 76px; overflow-x: hidden; }
+    body {
+      margin: 0; background: var(--bg); color: var(--ink); font-family: var(--sans);
+      line-height: 1.65; -webkit-font-smoothing: antialiased; overflow-x: hidden;
+      transition: background-color 0.2s ease, color 0.2s ease;
+    }
+    a { color: inherit; text-decoration: none; }
+    button, input { font: inherit; color: inherit; }
+    button { cursor: pointer; background: none; border: none; }
+    img, video { display: block; max-width: 100%; height: auto; }
+    .wrap { max-width: var(--max); margin: 0 auto; padding: 0 24px; }
+    .mono { font-family: var(--mono); }
+    .en-serif { font-family: var(--serif); font-style: italic; }
+
+    .backdrop {
+      position: fixed; inset: 0; pointer-events: none; z-index: -1;
+      background:
+        radial-gradient(circle at 82% 8%, var(--primary-soft), transparent 36%),
+        radial-gradient(circle at 12% 16%, rgba(120, 170, 56, 0.09), transparent 34%);
+    }
+
+    /* Sticky Nav */
+    header.nav {
+      position: sticky; top: 0; z-index: 40;
+      background: var(--nav-bg);
+      backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--line);
+    }
+    .nav-inner { height: 64px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    .brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; white-space: nowrap; }
+    .brand img { width: 32px; height: 32px; border-radius: 8px; box-shadow: var(--shadow-sm); }
+    .brand small { font-family: var(--mono); font-size: 11px; font-weight: 500; color: var(--muted); letter-spacing: 0.06em; }
+    nav.nav-links { display: flex; align-items: center; gap: 22px; font-size: 14px; color: var(--ink-2); }
+    nav.nav-links a:hover { color: var(--primary); }
+    .nav-actions { display: flex; align-items: center; gap: 8px; }
+    .pill-btn {
+      height: 34px; padding: 0 12px; border-radius: 999px;
+      border: 1px solid var(--line); background: var(--card);
+      font-size: 13px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px;
+      transition: border-color 0.15s ease, transform 0.15s ease;
+    }
+    .pill-btn:hover { border-color: var(--primary); transform: translateY(-1px); }
+    .pill-btn.icon-only { width: 34px; padding: 0; justify-content: center; }
+    .gh-btn {
+      height: 34px; padding: 0 14px; border-radius: 999px;
+      background: var(--ink); color: var(--bg); font-size: 13px; font-weight: 600;
+      display: inline-flex; align-items: center; gap: 7px;
+      transition: opacity 0.15s ease, transform 0.15s ease;
+    }
+    .gh-btn:hover { opacity: 0.88; transform: translateY(-1px); }
+    .gh-btn svg { width: 15px; height: 15px; fill: currentColor; }
+
+    /* Hero + Interactive Sandbox */
+    .hero { padding: 56px 0 42px; }
+    .hero-grid { display: grid; grid-template-columns: 1.02fr 1.08fr; gap: 40px; align-items: center; }
+    .sage-pill {
+      display: inline-flex; align-items: center; gap: 7px;
+      padding: 5px 13px; border-radius: 999px;
+      background: var(--sage-bg); color: var(--sage-ink);
+      font-size: 12.5px; font-weight: 700; white-space: nowrap;
+    }
+    .sage-pill svg { width: 14px; height: 14px; }
+    .hero h1 {
+      margin: 18px 0 16px;
+      font-size: clamp(2.15rem, 4.1vw, 3.3rem);
+      line-height: 1.15; letter-spacing: -0.025em; font-weight: 800;
+    }
+    .hero h1 em { font-style: normal; color: var(--primary); }
+    .hero-desc { margin: 0 0 24px; font-size: 16.5px; color: var(--ink-2); max-width: 520px; }
+    .hero-ctas { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+    .btn-primary {
+      height: 44px; padding: 0 22px; border-radius: 999px;
+      background: var(--primary-solid); color: var(--on-primary);
+      font-size: 14.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 8px;
+      box-shadow: 0 8px 20px rgba(168, 51, 0, 0.22);
+      transition: transform 0.15s ease, opacity 0.15s ease;
+    }
+    .btn-primary:hover { transform: translateY(-1px); opacity: 0.94; }
+    .btn-secondary {
+      height: 44px; padding: 0 20px; border-radius: 999px;
+      border: 1px solid var(--line-strong); background: var(--card);
+      font-size: 14.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 8px;
+      transition: border-color 0.15s ease, transform 0.15s ease;
+    }
+    .btn-secondary:hover { border-color: var(--primary); transform: translateY(-1px); }
+
+    /* Interactive Zero-Retention Relay Simulator */
+    .sim-card {
+      background: var(--card); border: 1px solid var(--line-strong);
+      border-radius: 24px; padding: 20px; box-shadow: var(--shadow-lg);
+      display: flex; flex-direction: column; gap: 14px; min-width: 0;
+    }
+    .sim-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .sim-title { font-size: 12.5px; font-family: var(--mono); font-weight: 700; color: var(--ink-2); letter-spacing: 0.04em; text-transform: uppercase; }
+    .sim-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+    .sim-tab {
+      padding: 5px 11px; border-radius: 999px; border: 1px solid var(--line);
+      background: var(--surface-low); font-size: 12px; font-weight: 600; color: var(--ink-2);
+    }
+    .sim-tab.active { background: var(--primary-soft); border-color: var(--primary); color: var(--primary); }
+
+    .sim-flow { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; min-width: 0; }
+    .sim-pane {
+      background: var(--surface-low); border: 1px solid var(--line);
+      border-radius: 14px; padding: 12px; display: flex; flex-direction: column; gap: 8px;
+      min-height: 112px; min-width: 0;
+    }
+    .sim-pane-head { display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; font-family: var(--mono); font-weight: 700; color: var(--muted); }
+    .sim-bubble {
+      padding: 8px 12px; border-radius: 12px 12px 4px 12px;
+      background: var(--primary-solid); color: #fff; font-size: 13px; line-height: 1.45;
+      word-break: break-word;
+    }
+    .sim-bubble.in {
+      border-radius: 12px 12px 12px 4px;
+      background: var(--surface-high); color: var(--ink);
+    }
+    .sim-relay-box {
+      background: #181915; color: #E5E2DD; border-radius: 14px; padding: 12px 14px;
+      border: 1.5px solid rgba(255, 181, 157, 0.28);
+      display: flex; flex-direction: column; gap: 8px;
+      transition: border-color 0.2s ease, background-color 0.2s ease;
+    }
+    .sim-relay-box.zeroed { border-color: rgba(160, 214, 99, 0.55); }
+    .sim-relay-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-family: var(--mono); font-size: 11.5px; }
+    .sim-relay-row {
+      font-family: var(--mono); font-size: 11.5px; padding: 8px 10px; border-radius: 9px;
+      background: rgba(255, 181, 157, 0.10); color: #FFB59D;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .sim-relay-box.zeroed .sim-relay-row { background: rgba(47, 76, 12, 0.45); color: #BDF57D; }
+    .sim-input-row { display: flex; gap: 8px; align-items: center; }
+    .sim-input {
+      flex: 1; min-width: 0; height: 38px; padding: 0 12px; border-radius: 10px;
+      border: 1px solid var(--line-strong); background: var(--bg); font-size: 13.5px;
+    }
+    .sim-send-btn {
+      height: 38px; padding: 0 14px; border-radius: 10px;
+      background: var(--primary-solid); color: #fff; font-size: 13px; font-weight: 600; white-space: nowrap;
+    }
+    .sim-ack-btn {
+      height: 38px; padding: 0 12px; border-radius: 10px;
+      background: var(--sage-bg); color: var(--sage-ink); font-size: 12.5px; font-weight: 700; white-space: nowrap;
+    }
+    .sim-ack-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .sim-fp-bar {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;
+      padding: 10px 12px; border-radius: 12px; background: var(--sage-bg); color: var(--sage-ink);
+      font-size: 12.5px; font-weight: 700;
+    }
+    .sim-fp-bar.warn { background: var(--danger-bg); color: var(--danger); }
+    .sim-fp-toggle {
+      font-size: 11.5px; font-weight: 700; padding: 4px 10px; border-radius: 999px;
+      border: 1px solid currentColor;
+    }
+    .sim-chunks { display: grid; grid-template-columns: repeat(10, 1fr); gap: 4px; }
+    .sim-chunk { height: 14px; border-radius: 4px; background: rgba(255,255,255,0.12); transition: background-color 0.2s; }
+    .sim-chunk.on { background: #FFB59D; }
+    .sim-chunk.ok { background: #A0D663; }
+
+    /* Facts Strip */
+    .facts {
+      margin-top: 34px; display: grid; grid-template-columns: repeat(4, 1fr);
+      background: var(--card); border: 1px solid var(--line); border-radius: 18px; overflow: hidden;
+      box-shadow: var(--shadow-sm);
+    }
+    .fact { padding: 20px 22px; border-right: 1px solid var(--line); }
+    .fact:last-child { border-right: none; }
+    .fact b { display: block; font-size: 24px; line-height: 1.25; font-weight: 800; color: var(--ink); margin-bottom: 4px; }
+    .fact span { font-size: 13px; color: var(--muted); }
+
+    /* Sections */
+    section { padding: 66px 0; }
+    .alt-band { background: var(--surface-low); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+    .sec-head { margin-bottom: 30px; max-width: 780px; }
+    .sec-kicker { font-family: var(--serif); font-style: italic; font-size: 17px; color: var(--primary); margin-bottom: 6px; }
+    .sec-head h2 { margin: 0 0 10px; font-size: clamp(1.65rem, 3vw, 2.3rem); line-height: 1.22; letter-spacing: -0.02em; }
+    .sec-head p { margin: 0; font-size: 15.5px; color: var(--ink-2); }
+
+    /* Video */
+    .video-shell {
+      border-radius: 22px; overflow: hidden; border: 1px solid var(--line-strong);
+      background: #131411; box-shadow: var(--shadow-lg);
+    }
+    .video-shell video { width: 100%; aspect-ratio: 16 / 9; display: block; }
+    .video-meta {
+      margin-top: 14px; display: flex; justify-content: space-between; align-items: center;
+      flex-wrap: wrap; gap: 10px; font-size: 14px; color: var(--ink-2);
+    }
+    .video-meta a { color: var(--primary); font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+
+    /* Bento Grid */
+    .bento { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+    .b-card {
+      background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+      padding: 24px; box-shadow: var(--shadow-sm); display: flex; flex-direction: column; gap: 10px;
+      transition: transform 0.18s ease, border-color 0.18s ease;
+    }
+    .b-card:hover { transform: translateY(-2px); border-color: var(--line-strong); }
+    .b-badge {
+      align-self: flex-start; padding: 4px 10px; border-radius: 8px;
+      background: var(--primary-soft); color: var(--primary);
+      font-family: var(--mono); font-size: 11.5px; font-weight: 700;
+    }
+    .b-badge.sage { background: var(--sage-bg); color: var(--sage-ink); }
+    .b-card h3 { margin: 2px 0 0; font-size: 18px; line-height: 1.3; font-weight: 700; }
+    .b-card p { margin: 0; font-size: 14px; color: var(--ink-2); line-height: 1.65; }
+
+    /* Screenshot Gallery */
+    .gallery-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 16px; margin-bottom: 26px; }
+    .filters { display: flex; gap: 8px; flex-wrap: wrap; }
+    .filter-pill {
+      padding: 7px 14px; border-radius: 999px; border: 1px solid var(--line);
+      background: var(--card); font-size: 13px; font-weight: 600; color: var(--ink-2);
+    }
+    .filter-pill.active { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+    .shots-mac { display: grid; grid-template-columns: repeat(2, 1fr); gap: 18px; margin-bottom: 18px; }
+    .shots-ios { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+    .shot-item {
+      margin: 0; background: var(--card); border: 1px solid var(--line);
+      border-radius: 16px; overflow: hidden; box-shadow: var(--shadow-sm); cursor: zoom-in;
+      transition: transform 0.18s ease, box-shadow 0.18s ease;
+    }
+    .shot-item:hover { transform: translateY(-2px); box-shadow: var(--shadow-md); }
+    .shot-item[hidden] { display: none; }
+    .shot-item figcaption { padding: 10px 14px; font-size: 13px; font-weight: 600; color: var(--ink-2); border-top: 1px solid var(--line); }
+
+    /* Architecture Steps */
+    .arch-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+    .arch-step {
+      background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 20px;
+    }
+    .arch-num { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--primary); margin-bottom: 8px; }
+    .arch-step h3 { margin: 0 0 8px; font-size: 16px; font-weight: 700; }
+    .arch-step p { margin: 0; font-size: 13.5px; color: var(--ink-2); }
+
+    /* Quick Start & FAQ */
+    .qs-grid { display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 28px; align-items: start; }
+    .cmd-box {
+      background: #171814; color: #E5E2DD; border-radius: 18px; padding: 20px;
+      border: 1px solid rgba(229, 226, 221, 0.14); font-family: var(--mono); font-size: 13px; line-height: 1.75;
+    }
+    .cmd-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid rgba(255,255,255,0.1); }
+    .copy-btn {
+      font-family: var(--sans); font-size: 12px; font-weight: 600; padding: 4px 12px;
+      border-radius: 999px; border: 1px solid rgba(255,181,157,0.4); color: #FFB59D;
+    }
+    .cmd-box pre { margin: 0; overflow-x: auto; white-space: pre; }
+    .cmd-c { color: #9C968E; }
+    .faq-list { display: flex; flex-direction: column; gap: 10px; }
+    details.faq {
+      background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 14px 18px;
+    }
+    details.faq summary { font-weight: 700; font-size: 14.5px; cursor: pointer; list-style: none; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+    details.faq summary::after { content: "+"; font-family: var(--mono); color: var(--primary); font-size: 18px; }
+    details.faq[open] summary::after { content: "−"; }
+    details.faq p { margin: 10px 0 0; font-size: 13.8px; color: var(--ink-2); }
+
+    /* Lightbox */
+    .lightbox {
+      position: fixed; inset: 0; z-index: 90; background: rgba(12, 12, 10, 0.86);
+      display: none; align-items: center; justify-content: center; padding: 28px;
+    }
+    .lightbox.open { display: flex; }
+    .lightbox img { max-width: 94vw; max-height: 88vh; border-radius: 14px; box-shadow: 0 30px 80px rgba(0,0,0,0.6); }
+    .lightbox button {
+      position: absolute; top: 20px; right: 24px; width: 42px; height: 42px; border-radius: 50%;
+      background: rgba(255,255,255,0.16); color: #fff; font-size: 22px;
+    }
+
+    /* Footer */
+    footer { border-top: 1px solid var(--line); padding: 34px 0 46px; color: var(--muted); font-size: 13.5px; }
+    .foot-inner { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 14px; }
+    .foot-brand { display: flex; align-items: center; gap: 10px; }
+    .foot-brand img { width: 22px; height: 22px; border-radius: 6px; }
+    .foot-links { display: flex; flex-wrap: wrap; gap: 18px; }
+    .foot-links a:hover { color: var(--primary); }
+
+    @media (max-width: 980px) {
+      .hero-grid, .qs-grid { grid-template-columns: 1fr; }
+      .bento { grid-template-columns: repeat(2, 1fr); }
+      .arch-grid { grid-template-columns: repeat(2, 1fr); }
+      .shots-ios { grid-template-columns: repeat(2, 1fr); }
+    }
+    @media (max-width: 720px) {
+      nav.nav-links { display: none; }
+      .facts { grid-template-columns: repeat(2, 1fr); }
+      .fact:nth-child(2) { border-right: none; }
+      .fact:nth-child(1), .fact:nth-child(2) { border-bottom: 1px solid var(--line); }
+      .bento, .shots-mac, .arch-grid, .sim-flow { grid-template-columns: 1fr; }
+      .hero { padding: 40px 0 28px; }
+      section { padding: 48px 0; }
+      .brand small { display: none; }
+      .wrap { padding: 0 16px; }
+      .sim-input-row { flex-wrap: wrap; }
+      .sim-input { flex: 1 1 100%; }
+      .sim-send-btn, .sim-ack-btn { flex: 1; }
+      .qs-grid > * { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="backdrop" aria-hidden="true"></div>
+
+  <header class="nav">
+    <div class="wrap nav-inner">
+      <a class="brand" href="#top">
+        <img src="assets/app-icon.svg" alt="EasyChat 轻聊" />
+        <span data-i18n="brandName">轻聊</span>
+        <small>EASYCHAT</small>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#video" data-i18n="navVideo">宣传片</a>
+        <a href="#features" data-i18n="navFeatures">核心能力</a>
+        <a href="#screenshots" data-i18n="navShots">实机截图</a>
+        <a href="#architecture" data-i18n="navArch">架构</a>
+        <a href="#quickstart" data-i18n="navStart">快速开始</a>
+      </nav>
+
+      <div class="nav-actions">
+        <button class="pill-btn" id="langToggle" type="button">EN</button>
+        <button class="pill-btn icon-only" id="themeToggle" type="button" aria-label="Toggle theme">◐</button>
+        <a class="gh-btn" href="https://github.com/davidzhanghui/easychat" target="_blank" rel="noopener">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+          <span>GitHub</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="wrap">
+        <div class="hero-grid">
+          <div>
+            <span class="sage-pill">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+              <span data-i18n="heroBadge">云端 0 B 留存 · Signal Protocol · MIT</span>
+            </span>
+
+            <h1 data-i18n-html="heroTitle">签收即销毁的<br><em>端到端私密聊天</em></h1>
+            <p class="hero-desc" data-i18n="heroDesc">
+              专为 iOS 17+ 与 macOS 14+ 打造的 1 对 1 原生加密聊天应用。服务端仅作为盲化密文信箱（最长 48 小时），接收方落盘确认后立即物理销毁，绝不保存用户档案与聊天历史。
+            </p>
+
+            <div class="hero-ctas">
+              <a class="btn-primary" href="#video" data-i18n="ctaFilm">观看 46 秒宣传片 ↓</a>
+              <a class="btn-secondary" href="https://github.com/davidzhanghui/easychat" target="_blank" rel="noopener" data-i18n="ctaSource">获取源码与自建指南</a>
+            </div>
+          </div>
+
+          <!-- Interactive E2EE & Zero-Retention Simulator -->
+          <div class="sim-card" aria-label="Interactive E2EE relay simulator">
+            <div class="sim-head">
+              <span class="sim-title" data-i18n="simTitle">交互演示 · 签收即销毁模拟器</span>
+              <div class="sim-tabs">
+                <button class="sim-tab active" type="button" data-mode="text" data-i18n="simTabText">私密文本</button>
+                <button class="sim-tab" type="button" data-mode="video" data-i18n="simTabVideo">200 MB 分片</button>
+              </div>
+            </div>
+
+            <div class="sim-flow">
+              <div class="sim-pane">
+                <div class="sim-pane-head"><span>SENDER (MAC)</span><span>DOUBLE RATCHET</span></div>
+                <div class="sim-bubble" id="simSentBubble">会议纪要已加密，阅后中转即销毁。</div>
+              </div>
+              <div class="sim-pane">
+                <div class="sim-pane-head"><span>RECEIVER (IPHONE)</span><span id="simRecvState">WAITING</span></div>
+                <div class="sim-bubble in" id="simRecvBubble">点击下方按钮体验密文投递与 ClientAck 销毁</div>
+              </div>
+            </div>
+
+            <div class="sim-relay-box" id="simRelayBox">
+              <div class="sim-relay-top">
+                <span>BLIND RELAY · GO + SQLITE WAL</span>
+                <span id="simRelayTTL" style="color:#FFB59D;">TTL 48:00:00 · 0 B</span>
+              </div>
+              <div class="sim-relay-row" id="simRelayRow">table envelopes (empty) — 服务端零明文</div>
+              <div class="sim-chunks" id="simChunks" style="display:none;"></div>
+            </div>
+
+            <div class="sim-input-row">
+              <input class="sim-input" id="simInput" type="text" maxlength="64" value="会议纪要已加密，阅后中转即销毁。" aria-label="Message text" />
+              <button class="sim-send-btn" id="simSendBtn" type="button" data-i18n="simSend">加密发送</button>
+              <button class="sim-ack-btn" id="simAckBtn" type="button" disabled data-i18n="simAck">签收销毁</button>
+            </div>
+
+            <div class="sim-fp-bar" id="simFpBar">
+              <span class="mono" id="simFpText">✓ 7926 · 9734 · 8954 · 6487</span>
+              <button class="sim-fp-toggle" id="simFpToggle" type="button" data-i18n="simFpBtn">模拟中间人篡改</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="facts">
+          <div class="fact">
+            <b>0 B</b>
+            <span data-i18n="fact1">签收确认后服务端密文留存</span>
+          </div>
+          <div class="fact">
+            <b>≤ 48 h</b>
+            <span data-i18n="fact2">离线信箱硬上限，超配拒绝启动</span>
+          </div>
+          <div class="fact">
+            <b>200 MB</b>
+            <span data-i18n="fact3">视频 10 MB 切片直传 Cloudflare R2</span>
+          </div>
+          <div class="fact">
+            <b>v0.110.0</b>
+            <span data-i18n="fact4">官方 signalapp/libsignal 协议引擎</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="video" class="alt-band">
+      <div class="wrap">
+          <div class="sec-head">
+            <div class="sec-kicker">Product Film · 46s</div>
+            <h2 data-i18n="vidTitle">46 秒看懂轻聊如何把云端归零</h2>
+            <p data-i18n="vidSub">覆盖盲化中转销毁、Signal 双向配对与 16 位指纹、20 片直传 R2 与双端原生体验。</p>
+          </div>
+
+        <div class="video-shell">
+          <video controls preload="metadata" poster="assets/promo-poster.png" playsinline>
+            <source src="assets/easychat-promo.mp4" type="video/mp4" />
+          </video>
+        </div>
+        <div class="video-meta">
+          <span data-i18n="vidNote">1080p · 30 fps · H.264 + AAC 原创配乐与动作音效（3.3 MB）</span>
+          <a href="assets/easychat-promo.mp4" download data-i18n="vidDl">下载 MP4 原片</a>
+        </div>
+      </div>
+    </section>
+
+    <section id="features">
+      <div class="wrap">
+        <div class="sec-head">
+          <div class="sec-kicker">Capabilities</div>
+          <h2 data-i18n="featTitle">克制、可靠、可审计的私密通讯底座</h2>
+          <p data-i18n="featSub">每一项安全边界都落实在分层源码与自动化静态守卫之中。</p>
+        </div>
+
+        <div class="bento">
+          <article class="b-card">
+            <span class="b-badge sage">ZERO RETENTION</span>
+            <h3 data-i18n="f1t">签收即物理销毁</h3>
+            <p data-i18n="f1d">服务端不存用户档案、好友列表与明文。收到接收方 ClientAck 后立刻执行 SQLite DELETE 并清除 R2 临时分片；未签收密文最长 48 小时硬过期。</p>
+          </article>
+          <article class="b-card">
+            <span class="b-badge">LIBSIGNAL V0.110.0</span>
+            <h3 data-i18n="f2t">Signal 双棘轮加密</h3>
+            <p data-i18n="f2d">完整接入 X3DH + Double Ratchet，提供前向安全与泄露自愈；通过 16 位对称数字安全指纹离线核验公钥，防范中间人攻击。</p>
+          </article>
+          <article class="b-card">
+            <span class="b-badge">10 MB AEAD</span>
+            <h3 data-i18n="f3t">200 MB 分片直传 R2</h3>
+            <p data-i18n="f3d">视频上限 200 MB（20 片）、非视频上限 50 MB（5 片），逐片 AES-256-GCM + 独立 HKDF nonce 与 AAD 绑定，直传 Cloudflare R2，Go 网关零内存压力。</p>
+          </article>
+          <article class="b-card">
+            <span class="b-badge sage">RELIABILITY</span>
+            <h3 data-i18n="f4t">四重防丢消息闭环</h3>
+            <p data-i18n="f4d">发送端 Outbox 指数退避重试 + 服务端 msg_id 唯一索引幂等 + 重连 PullSince 补拉 + 严格「先原子落盘再发 ClientAck」。</p>
+          </article>
+          <article class="b-card">
+            <span class="b-badge">SWIFT 6 + SWIFTUI</span>
+            <h3 data-i18n="f5t">仿微信三 Tab / 三栏双端</h3>
+            <p data-i18n="f5d">iOS 17+ 三 Tab（聊天/通讯录/设置）配按住说话与语法高亮预览；macOS 14+ 三栏工作台配快捷键；会话与联系人彻底解耦，支持中英即时切换。</p>
+          </article>
+          <article class="b-card">
+            <span class="b-badge">LOCAL VAULT</span>
+            <h3 data-i18n="f6t">零明文本地库与无云迁机</h3>
+            <p data-i18n="f6d">所有本地记录与附件均以 AES-256-GCM 加密并由 Keychain 主密钥守护。换机支持局域网 Bonjour 近场迁移或 .ecbk 口令加密备份。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="screenshots" class="alt-band">
+      <div class="wrap">
+        <div class="gallery-head">
+          <div class="sec-head" style="margin-bottom:0;">
+            <div class="sec-kicker">Real App Screenshots</div>
+            <h2 data-i18n="shotTitle">macOS 与 iOS 实机界面</h2>
+            <p data-i18n="shotSub">全部截图来自隔离演示构建的真实界面（不含任何个人隐私数据），点击任意图片可放大预览。</p>
+          </div>
+          <div class="filters" role="group" aria-label="Platform filter">
+            <button class="filter-pill active" type="button" data-plat="all" data-i18n="pAll">全部 (8)</button>
+            <button class="filter-pill" type="button" data-plat="mac" data-i18n="pMac">macOS (4)</button>
+            <button class="filter-pill" type="button" data-plat="ios" data-i18n="pIos">iOS (4)</button>
+          </div>
+        </div>
+
+        <div class="shots-mac">
+          <figure class="shot-item" data-plat="mac"><img src="screenshots/mac-chat-light.png" alt="macOS Warm Linen workspace" loading="lazy" /><figcaption data-i18n="sMac1">macOS 浅色暖亚麻三栏工作台</figcaption></figure>
+          <figure class="shot-item" data-plat="mac"><img src="screenshots/mac-chat-dark.png" alt="macOS Dark Mode workspace" loading="lazy" /><figcaption data-i18n="sMac2">macOS 深色炭黑主题与语音波形</figcaption></figure>
+          <figure class="shot-item" data-plat="mac"><img src="screenshots/mac-pairing.png" alt="macOS mutual QR pairing" loading="lazy" /><figcaption data-i18n="sMac3">双向扫码 / 一次性连接码配对弹窗</figcaption></figure>
+          <figure class="shot-item" data-plat="mac"><img src="screenshots/mac-storage.png" alt="macOS local vault storage" loading="lazy" /><figcaption data-i18n="sMac4">本机加密库占用统计与分类清理</figcaption></figure>
+        </div>
+        <div class="shots-ios">
+          <figure class="shot-item" data-plat="ios"><img src="screenshots/ios-chats.png" alt="iOS chats tab" loading="lazy" /><figcaption data-i18n="sIos1">iOS 三 Tab 聊天列表</figcaption></figure>
+          <figure class="shot-item" data-plat="ios"><img src="screenshots/ios-chat-room.png" alt="iOS chat room" loading="lazy" /><figcaption data-i18n="sIos2">单聊气泡与底部输入栏</figcaption></figure>
+          <figure class="shot-item" data-plat="ios"><img src="screenshots/ios-contact-safety.png" alt="iOS 16-digit safety number" loading="lazy" /><figcaption data-i18n="sIos3">16 位对称安全指纹核验</figcaption></figure>
+          <figure class="shot-item" data-plat="ios"><img src="screenshots/ios-backup.png" alt="iOS encrypted backup" loading="lazy" /><figcaption data-i18n="sIos4">局域网迁机与 .ecbk 备份</figcaption></figure>
+        </div>
+      </div>
+    </section>
+
+    <section id="architecture">
+      <div class="wrap">
+        <div class="sec-head">
+          <div class="sec-kicker">How It Works</div>
+          <h2 data-i18n="archTitle">一条消息的四步零留存旅程</h2>
+          <p data-i18n="archSub">无需 Docker、单文件 Go 静态二进制配合纯 Go SQLite WAL 与 Cloudflare R2，低成本即可自建运行。</p>
+        </div>
+
+        <div class="arch-grid">
+          <div class="arch-step">
+            <div class="arch-num">01 / ENCRYPT</div>
+            <h3 data-i18n="a1t">端侧双棘轮加密</h3>
+            <p data-i18n="a1d">文本与元数据经 libsignal 加密；大文件按 10 MB 切片执行 AES-256-GCM 并生成预签名直传 R2。</p>
+          </div>
+          <div class="arch-step">
+            <div class="arch-num">02 / RELAY</div>
+            <h3 data-i18n="a2t">盲化中转暂存</h3>
+            <p data-i18n="a2d">Ed25519 鉴权 + DeliveryToken 校验后幂等写入 SQLite WAL，分配严格递增 inbox_seq，硬 TTL ≤ 48h。</p>
+          </div>
+          <div class="arch-step">
+            <div class="arch-num">03 / COMMIT</div>
+            <h3 data-i18n="a3t">先事务落盘本机</h3>
+            <p data-i18n="a3d">接收端实时接收或 PullSince 补拉，解密校验 AAD 无误后原子写入 AES-256-GCM 本地库。</p>
+          </div>
+          <div class="arch-step">
+            <div class="arch-num">04 / DESTROY</div>
+            <h3 data-i18n="a4t">签收即物理归零</h3>
+            <p data-i18n="a4d">仅在落盘成功后发回 ClientAck，服务端立即 DELETE 密文记录并触发 R2 DeleteObject 彻底销毁。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart" class="alt-band">
+      <div class="wrap">
+        <div class="sec-head">
+          <div class="sec-kicker">Quick Start &amp; FAQ</div>
+          <h2 data-i18n="qsTitle">三分钟运行全量验证与构建</h2>
+        </div>
+
+        <div class="qs-grid">
+          <div class="cmd-box">
+            <div class="cmd-top">
+              <span class="mono" style="color:#C9B5AE;">bash · EasyChat</span>
+              <button class="copy-btn" id="copyCmd" type="button" data-i18n="copyBtn">复制命令</button>
+            </div>
+<pre id="qsCode"><span class="cmd-c"># 1. 克隆并启用本地静态守卫 Git Hooks</span>
+git clone https://github.com/davidzhanghui/easychat.git
+cd easychat &amp;&amp; make install-hooks
+
+<span class="cmd-c"># 2. 运行全量门禁（静态守卫 + Go 竞态 + Swift 零警告 + Linux 编译）</span>
+make verify
+
+<span class="cmd-c"># 3. 构建 iOS / macOS 原生客户端</span>
+make build-libsignal
+make build-macos
+make build-ios-sim</pre>
+          </div>
+
+          <div class="faq-list">
+            <details class="faq" open>
+              <summary data-i18n="q1">服务端真的不保留聊天记录和用户档案吗？</summary>
+              <p data-i18n="a1">是的。服务端仅以 SQLite WAL 暂存密文（硬上限 48 小时），无用户表、好友表与明文字段。接收端原子落盘并发回 ClientAck 后立刻物理 DELETE 密文行与关联 R2 分片。</p>
+            </details>
+            <details class="faq">
+              <summary data-i18n="q2">为什么不支持云端多端同步同一账号？</summary>
+              <p data-i18n="a2">为坚持零留存边界，iPhone 与 macOS 各自持有独立身份与单棘轮会话，不经云端扇出。换机使用局域网近场迁移或 .ecbk 口令加密备份包。</p>
+            </details>
+            <details class="faq">
+              <summary data-i18n="q3">弱网或断线时会不会丢消息？</summary>
+              <p data-i18n="a3">不会。Outbox 在收到 RelayAck 前持续幂等重发，服务端按 msg_id 唯一索引去重并返回单调 inbox_seq，重连自动 PullSince 补拉，落盘成功前绝不发送 ClientAck。</p>
+            </details>
+            <details class="faq">
+              <summary data-i18n="q4">200 MB 大视频会压垮低配 VPS 吗？</summary>
+              <p data-i18n="a4">不会。视频（200 MB 上限）与文件（50 MB 上限）按固定 10 MB 切片执行 AES-256-GCM 加密，预签名直传 Cloudflare R2，不经 Go 中转服务内存。</p>
+            </details>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap foot-inner">
+      <div class="foot-brand">
+        <img src="assets/app-icon.svg" alt="EasyChat" />
+        <span data-i18n="footText">轻聊 EasyChat — Built by David (@davidzhanghui) · MIT License</span>
+      </div>
+      <div class="foot-links">
+        <a href="https://davidzhanghui.github.io/easy-series/" target="_blank" rel="noopener" data-i18n="footSeries">轻系列 Easy Series</a>
+        <a href="https://github.com/davidzhanghui/easychat/blob/main/README_ZH.md" target="_blank" rel="noopener">README 中文</a>
+        <a href="https://github.com/davidzhanghui/easychat/blob/main/docs/deployment.md" target="_blank" rel="noopener" data-i18n="footDeploy">VPS 部署手册</a>
+        <a href="https://github.com/davidzhanghui/easychat" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </footer>
+
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Screenshot preview">
+    <button id="lbClose" type="button" aria-label="Close">×</button>
+    <img id="lbImg" src="" alt="" />
+  </div>
+
+  <script>
+    (function () {
+      const I18N = {
+        zh: {
+          brandName: '轻聊', navVideo: '宣传片', navFeatures: '核心能力', navShots: '实机截图', navArch: '架构', navStart: '快速开始',
+          heroBadge: '云端 0 B 留存 · Signal Protocol · MIT',
+          heroTitle: '签收即销毁的<br><em>端到端私密聊天</em>',
+          heroDesc: '专为 iOS 17+ 与 macOS 14+ 打造的 1 对 1 原生加密聊天应用。服务端仅作为盲化密文信箱（最长 48 小时），接收方落盘确认后立即物理销毁，绝不保存用户档案与聊天历史。',
+          ctaFilm: '观看 46 秒宣传片 ↓', ctaSource: '获取源码与自建指南',
+          simTitle: '交互演示 · 签收即销毁模拟器', simTabText: '私密文本', simTabVideo: '200 MB 分片',
+          simSend: '加密发送', simAck: '签收销毁', simFpBtn: '模拟中间人篡改', simFpRestore: '恢复一致指纹',
+          fact1: '签收确认后服务端密文留存', fact2: '离线信箱硬上限，超配拒绝启动',
+          fact3: '视频 10 MB 切片直传 Cloudflare R2', fact4: '官方 signalapp/libsignal 协议引擎',
+          vidTitle: '46 秒看懂轻聊如何把云端归零',
+          vidSub: '覆盖盲化中转销毁、Signal 双向配对与 16 位指纹、20 片直传 R2 与双端原生体验。',
+          vidNote: '1080p · 30 fps · H.264 + AAC 原创配乐与动作音效（3.3 MB）', vidDl: '下载 MP4 原片',
+          featTitle: '克制、可靠、可审计的私密通讯底座', featSub: '每一项安全边界都落实在分层源码与自动化静态守卫之中。',
+          f1t: '签收即物理销毁', f1d: '服务端不存用户档案、好友列表与明文。收到接收方 ClientAck 后立刻执行 SQLite DELETE 并清除 R2 临时分片；未签收密文最长 48 小时硬过期。',
+          f2t: 'Signal 双棘轮加密', f2d: '完整接入 X3DH + Double Ratchet，提供前向安全与泄露自愈；通过 16 位对称数字安全指纹离线核验公钥，防范中间人攻击。',
+          f3t: '200 MB 分片直传 R2', f3d: '视频上限 200 MB（20 片）、非视频上限 50 MB（5 片），逐片 AES-256-GCM + 独立 HKDF nonce 与 AAD 绑定，直传 Cloudflare R2，Go 网关零内存压力。',
+          f4t: '四重防丢消息闭环', f4d: '发送端 Outbox 指数退避重试 + 服务端 msg_id 唯一索引幂等 + 重连 PullSince 补拉 + 严格「先原子落盘再发 ClientAck」。',
+          f5t: '仿微信三 Tab / 三栏双端', f5d: 'iOS 17+ 三 Tab（聊天/通讯录/设置）配按住说话与语法高亮预览；macOS 14+ 三栏工作台配快捷键；会话与联系人彻底解耦，支持中英即时切换。',
+          f6t: '零明文本地库与无云迁机', f6d: '所有本地记录与附件均以 AES-256-GCM 加密并由 Keychain 主密钥守护。换机支持局域网 Bonjour 近场迁移或 .ecbk 口令加密备份。',
+          shotTitle: 'macOS 与 iOS 实机界面', shotSub: '全部截图来自隔离演示构建的真实界面（不含任何个人隐私数据），点击任意图片可放大预览。',
+          pAll: '全部 (8)', pMac: 'macOS (4)', pIos: 'iOS (4)',
+          sMac1: 'macOS 浅色暖亚麻三栏工作台', sMac2: 'macOS 深色炭黑主题与语音波形',
+          sMac3: '双向扫码 / 一次性连接码配对弹窗', sMac4: '本机加密库占用统计与分类清理',
+          sIos1: 'iOS 三 Tab 聊天列表', sIos2: '单聊气泡与底部输入栏',
+          sIos3: '16 位对称安全指纹核验', sIos4: '局域网迁机与 .ecbk 备份',
+          archTitle: '一条消息的四步零留存旅程', archSub: '无需 Docker、单文件 Go 静态二进制配合纯 Go SQLite WAL 与 Cloudflare R2，低成本即可自建运行。',
+          a1t: '端侧双棘轮加密', a1d: '文本与元数据经 libsignal 加密；大文件按 10 MB 切片执行 AES-256-GCM 并生成预签名直传 R2。',
+          a2t: '盲化中转暂存', a2d: 'Ed25519 鉴权 + DeliveryToken 校验后幂等写入 SQLite WAL，分配严格递增 inbox_seq，硬 TTL ≤ 48h。',
+          a3t: '先事务落盘本机', a3d: '接收端实时接收或 PullSince 补拉，解密校验 AAD 无误后原子写入 AES-256-GCM 本地库。',
+          a4t: '签收即物理归零', a4d: '仅在落盘成功后发回 ClientAck，服务端立即 DELETE 密文记录并触发 R2 DeleteObject 彻底销毁。',
+          qsTitle: '三分钟运行全量验证与构建', copyBtn: '复制命令', copiedBtn: '已复制 ✓',
+          q1: '服务端真的不保留聊天记录和用户档案吗？', a1: '是的。服务端仅以 SQLite WAL 暂存密文（硬上限 48 小时），无用户表、好友表与明文字段。接收端原子落盘并发回 ClientAck 后立刻物理 DELETE 密文行与关联 R2 分片。',
+          q2: '为什么不支持云端多端同步同一账号？', a2: '为坚持零留存边界，iPhone 与 macOS 各自持有独立身份与单棘轮会话，不经云端扇出。换机使用局域网近场迁移或 .ecbk 口令加密备份包。',
+          q3: '弱网或断线时会不会丢消息？', a3: '不会。Outbox 在收到 RelayAck 前持续幂等重发，服务端按 msg_id 唯一索引去重并返回单调 inbox_seq，重连自动 PullSince 补拉，落盘成功前绝不发送 ClientAck。',
+          q4: '200 MB 大视频会压垮低配 VPS 吗？', a4: '不会。视频（200 MB 上限）与文件（50 MB 上限）按固定 10 MB 切片执行 AES-256-GCM 加密，预签名直传 Cloudflare R2，不经 Go 中转服务内存。',
+          footText: '轻聊 EasyChat — Built by David (@davidzhanghui) · MIT License',
+          footSeries: '轻系列 Easy Series', footDeploy: 'VPS 部署手册'
+        },
+        en: {
+          brandName: 'EasyChat', navVideo: 'Film', navFeatures: 'Features', navShots: 'Screenshots', navArch: 'Architecture', navStart: 'Quick Start',
+          heroBadge: '0 B Cloud Retention · Signal Protocol · MIT',
+          heroTitle: 'Private 1-on-1 Chat,<br><em>Destroyed on Ack</em>',
+          heroDesc: 'Native end-to-end encrypted messaging for iOS 17+ and macOS 14+. The blind relay stores ciphertext only up to 48 hours and physically deletes it the instant the receiver commits locally.',
+          ctaFilm: 'Watch 46s Promo Film ↓', ctaSource: 'Source & Self-Hosting',
+          simTitle: 'Interactive · Zero-Retention Simulator', simTabText: 'Private Text', simTabVideo: '200 MB Chunks',
+          simSend: 'Encrypt & Send', simAck: 'Ack & Destroy', simFpBtn: 'Simulate MITM', simFpRestore: 'Restore Match',
+          fact1: 'Relay storage after ClientAck', fact2: 'Hard offline mailbox TTL cap',
+          fact3: 'Direct 10 MB chunks to Cloudflare R2', fact4: 'Official signalapp/libsignal engine',
+          vidTitle: 'See Zero-Retention Messaging in 46 Seconds',
+          vidSub: 'Blind relay deletion, mutual QR pairing & 16-digit fingerprints, 20×10 MB R2 direct streaming, and native dual clients.',
+          vidNote: '1080p · 30 fps · H.264 + AAC original score & SFX (3.3 MB)', vidDl: 'Download MP4',
+          featTitle: 'Restrained, Auditable, Built for Privacy', featSub: 'Every security boundary is enforced by strict layer guards and automated tests.',
+          f1t: 'Physical Deletion on Ack', f1d: 'No user table, no contact list, no plaintext on the server. Receiving ClientAck runs SQLite DELETE and removes temporary R2 objects immediately.',
+          f2t: 'Signal Double Ratchet', f2d: 'Powered by official libsignal v0.110.0 (X3DH + Double Ratchet) with symmetric 16-digit Safety Numbers for out-of-band MITM verification.',
+          f3t: '200 MB Chunked R2 Direct', f3d: '200 MB video (20 chunks) and 50 MB files (5 chunks) encrypt via AES-256-GCM with per-chunk HKDF nonces & AAD straight to Cloudflare R2.',
+          f4t: '4-Layer No-Loss Delivery', f4d: 'Sender Outbox retries + idempotent msg_id unique index + PullSince catch-up + strict "atomic local commit before ClientAck".',
+          f5t: 'Native 3-Tab / 3-Col UX', f5d: 'iOS 17+ 3-tab app with hold-to-talk & syntax preview; macOS 14+ 3-column workspace with shortcuts; decoupled chats/contacts & instant EN/ZH.',
+          f6t: 'Zero-Plaintext Local Vault', f6d: 'Everything rests in AES-256-GCM protected by Keychain master keys. Move devices over LAN Bonjour migration or .ecbk passphrase archives.',
+          shotTitle: 'Real macOS & iOS Screenshots', shotSub: 'Captured from isolated demo builds with fictional data — zero personal info. Click any image to zoom.',
+          pAll: 'All (8)', pMac: 'macOS (4)', pIos: 'iOS (4)',
+          sMac1: 'macOS Warm Linen 3-column workspace', sMac2: 'macOS Dark theme & voice waveform',
+          sMac3: 'Mutual QR / one-time code pairing', sMac4: 'Local encrypted vault storage manager',
+          sIos1: 'iOS 3-tab conversation list', sIos2: 'Chat bubbles & mobile composer',
+          sIos3: '16-digit symmetric Safety Number', sIos4: 'LAN migration & .ecbk backup',
+          archTitle: 'Four Steps to Zero Server Retention', archSub: 'Zero Docker needed — one static Go binary, pure Go SQLite WAL, and Cloudflare R2.',
+          a1t: 'Encrypt on Device', a1d: 'libsignal encrypts payloads; large attachments slice into 10 MB AES-256-GCM chunks straight to R2.',
+          a2t: 'Blind Relay Queue', a2d: 'After Ed25519 & DeliveryToken checks, ciphertext lands idempotently in SQLite WAL with TTL ≤ 48h.',
+          a3t: 'Commit Locally First', a3d: 'Receiver fetches via WSS push or PullSince, verifies AAD, and atomically writes to the local vault.',
+          a4t: 'Destroy on ClientAck', a4d: 'Only after commit does ClientAck fire — triggering SQLite DELETE and R2 DeleteObject instantly.',
+          qsTitle: 'Run Full Checks & Builds in 3 Minutes', copyBtn: 'Copy', copiedBtn: 'Copied ✓',
+          q1: 'Does the relay really store no history or profiles?', a1: 'Yes. The relay only keeps temporary ciphertext in SQLite WAL (max 48h) with no user or friend tables. ClientAck triggers immediate physical DELETE and R2 cleanup.',
+          q2: 'Why is there no cloud multi-device sync?', a2: 'To keep the attack surface minimal and retention zero, iPhone and Mac hold independent identities and single ratchets. Migrate over LAN or .ecbk encrypted archives.',
+          q3: 'Can weak networks lose messages?', a3: 'No. Outbox retries idempotently until RelayAck, msg_id deduplicates server-side with monotonic inbox_seq, PullSince catches up on reconnect, and ClientAck only fires after local commit.',
+          q4: 'Will 200 MB videos overload a small VPS?', a4: 'No. Videos (200 MB) and files (50 MB) encrypt in 10 MB chunks and upload directly to Cloudflare R2 via presigned URLs, bypassing Go relay memory.',
+          footText: 'EasyChat · 轻聊 — Built by David (@davidzhanghui) · MIT License',
+          footSeries: 'Easy Series', footDeploy: 'VPS Deployment Guide'
+        }
+      };
+
+      const root = document.documentElement;
+      const langToggle = document.getElementById('langToggle');
+      const themeToggle = document.getElementById('themeToggle');
+
+      function applyLang(lang) {
+        const dict = I18N[lang] || I18N.zh;
+        root.lang = lang === 'en' ? 'en' : 'zh-CN';
+        langToggle.textContent = lang === 'en' ? '中文' : 'EN';
+        document.querySelectorAll('[data-i18n]').forEach(el => {
+          const k = el.getAttribute('data-i18n');
+          if (dict[k] !== undefined) el.textContent = dict[k];
+        });
+        document.querySelectorAll('[data-i18n-html]').forEach(el => {
+          const k = el.getAttribute('data-i18n-html');
+          if (dict[k] !== undefined) el.innerHTML = dict[k];
+        });
+        if (fpTampered) fpToggle.textContent = dict.simFpRestore;
+        else fpToggle.textContent = dict.simFpBtn;
+        try { localStorage.setItem('easychat-lang', lang); } catch (e) {}
+      }
+
+      function applyTheme(t) {
+        root.setAttribute('data-theme', t);
+        themeToggle.textContent = t === 'dark' ? '☀' : '◐';
+        try { localStorage.setItem('easychat-theme', t); } catch (e) {}
+      }
+
+      // Interactive Simulator
+      const simTabs = document.querySelectorAll('.sim-tab');
+      const simInput = document.getElementById('simInput');
+      const simSent = document.getElementById('simSentBubble');
+      const simRecv = document.getElementById('simRecvBubble');
+      const simRecvState = document.getElementById('simRecvState');
+      const simRelayBox = document.getElementById('simRelayBox');
+      const simRelayTTL = document.getElementById('simRelayTTL');
+      const simRelayRow = document.getElementById('simRelayRow');
+      const simChunks = document.getElementById('simChunks');
+      const simSendBtn = document.getElementById('simSendBtn');
+      const simAckBtn = document.getElementById('simAckBtn');
+      const fpBar = document.getElementById('simFpBar');
+      const fpText = document.getElementById('simFpText');
+      const fpToggle = document.getElementById('simFpToggle');
+      let simMode = 'text';
+      let fpTampered = false;
+      let seq = 1042;
+      let timer = null;
+
+      for (let i = 0; i < 20; i++) {
+        const d = document.createElement('div');
+        d.className = 'sim-chunk';
+        simChunks.appendChild(d);
+      }
+
+      simTabs.forEach(tab => tab.addEventListener('click', () => {
+        simMode = tab.dataset.mode;
+        simTabs.forEach(t => t.classList.toggle('active', t === tab));
+        const isEn = root.lang === 'en';
+        if (simMode === 'video') {
+          simInput.value = 'sunset-4k.mp4 (200 MB · 20 × 10 MB)';
+          simInput.disabled = true;
+          simChunks.style.display = 'grid';
+          simRelayRow.textContent = isEn ? 'Ready to stream 20 encrypted chunks → R2' : '待分片直传 20 × 10 MB AES-256-GCM → R2';
+        } else {
+          simInput.disabled = false;
+          simInput.value = isEn ? 'Notes encrypted — zero retention on ack.' : '会议纪要已加密，阅后中转即销毁。';
+          simChunks.style.display = 'none';
+          simRelayRow.textContent = 'table envelopes (empty) — 服务端零明文';
+        }
+        simRelayBox.classList.remove('zeroed');
+        simAckBtn.disabled = true;
+        simRecvState.textContent = 'WAITING';
+        [...simChunks.children].forEach(c => c.className = 'sim-chunk');
+      }));
+
+      simSendBtn.addEventListener('click', () => {
+        if (timer) clearInterval(timer);
+        const msg = simInput.value.trim() || 'Secret message';
+        const isEn = root.lang === 'en';
+        seq += 1;
+        simSent.textContent = msg;
+        simRelayBox.classList.remove('zeroed');
+        simRecvState.textContent = isEn ? 'RECEIVED · COMMITTED' : '已落盘本地';
+        simRecv.textContent = isEn ? '✓ Decrypted: ' + msg : '✓ 已解密：' + msg;
+        simAckBtn.disabled = false;
+
+        if (simMode === 'video') {
+          const kids = [...simChunks.children];
+          kids.forEach(c => c.className = 'sim-chunk');
+          let k = 0;
+          simRelayTTL.textContent = 'R2 PRESIGNED PUT · 0 B IN GO RAM';
+          simRelayTTL.style.color = '#FFB59D';
+          simRelayRow.textContent = `blob=r2_${seq} part=0/20 aad=chunk_index|is_final`;
+          timer = setInterval(() => {
+            if (k < kids.length) {
+              kids[k].classList.add('on');
+              k++;
+              simRelayRow.textContent = `blob=r2_${seq} part=${k}/20 (${k * 10} MB) encrypted`;
+            } else {
+              clearInterval(timer);
+              simRelayTTL.textContent = 'TTL 47:59:58 · 200 MB IN R2';
+            }
+          }, 55);
+        } else {
+          const hex = ((seq * 2654435761) >>> 0).toString(16).padStart(8, '0');
+          simRelayTTL.textContent = 'TTL 47:59:59 · 1.4 KB';
+          simRelayTTL.style.color = '#FFB59D';
+          simRelayRow.textContent = `seq=${seq} cipher=0x${hex}…e21b (blind)`;
+        }
+      });
+
+      simAckBtn.addEventListener('click', () => {
+        if (timer) clearInterval(timer);
+        const isEn = root.lang === 'en';
+        simRelayBox.classList.add('zeroed');
+        simRelayTTL.textContent = 'DELETED · 0 B';
+        simRelayTTL.style.color = '#A0D663';
+        if (simMode === 'video') {
+          [...simChunks.children].forEach(c => { c.className = 'sim-chunk ok'; });
+          simRelayRow.textContent = `✓ ClientAck → DELETE envelopes + R2 DeleteObject (0 B)`;
+        } else {
+          simRelayRow.textContent = `✓ DELETE FROM envelopes WHERE inbox_seq=${seq} (0 B)`;
+        }
+        simRecvState.textContent = isEn ? 'ACKED · 0 B CLOUD' : '已签收 · 云端 0 B';
+        simAckBtn.disabled = true;
+      });
+
+      fpToggle.addEventListener('click', () => {
+        fpTampered = !fpTampered;
+        const dict = I18N[root.lang === 'en' ? 'en' : 'zh'];
+        if (fpTampered) {
+          fpBar.classList.add('warn');
+          fpText.textContent = root.lang === 'en' ? '⚠ 4018 · 5512 · 9903 · 1174 (MISMATCH)' : '⚠ 4018 · 5512 · 9903 · 1174（公钥不匹配！）';
+          fpToggle.textContent = dict.simFpRestore;
+        } else {
+          fpBar.classList.remove('warn');
+          fpText.textContent = '✓ 7926 · 9734 · 8954 · 6487';
+          fpToggle.textContent = dict.simFpBtn;
+        }
+      });
+
+      // Screenshot filter + Lightbox
+      const pBtns = document.querySelectorAll('.filter-pill');
+      const shotItems = document.querySelectorAll('.shot-item');
+      pBtns.forEach(btn => btn.addEventListener('click', () => {
+        const p = btn.dataset.plat;
+        pBtns.forEach(b => b.classList.toggle('active', b === btn));
+        shotItems.forEach(it => { it.hidden = !(p === 'all' || it.dataset.plat === p); });
+      }));
+      const lb = document.getElementById('lightbox');
+      const lbImg = document.getElementById('lbImg');
+      shotItems.forEach(it => it.addEventListener('click', () => {
+        const img = it.querySelector('img');
+        lbImg.src = img.src; lbImg.alt = img.alt;
+        lb.classList.add('open');
+      }));
+      document.getElementById('lbClose').addEventListener('click', () => lb.classList.remove('open'));
+      lb.addEventListener('click', e => { if (e.target === lb) lb.classList.remove('open'); });
+      document.addEventListener('keydown', e => { if (e.key === 'Escape') lb.classList.remove('open'); });
+
+      // Copy quick start
+      const copyBtn = document.getElementById('copyCmd');
+      copyBtn.addEventListener('click', () => {
+        const text = `git clone https://github.com/davidzhanghui/easychat.git\ncd easychat && make install-hooks\nmake verify\nmake build-libsignal && make build-macos && make build-ios-sim`;
+        navigator.clipboard?.writeText(text).catch(() => {});
+        const dict = I18N[root.lang === 'en' ? 'en' : 'zh'];
+        copyBtn.textContent = dict.copiedBtn;
+        setTimeout(() => { copyBtn.textContent = dict.copyBtn; }, 2000);
+      });
+
+      // Init Lang & Theme
+      const urlLang = new URLSearchParams(window.location.search).get('lang');
+      let initLang = 'zh';
+      try { initLang = urlLang === 'en' ? 'en' : (localStorage.getItem('easychat-lang') || 'zh'); } catch (e) {}
+      if (urlLang === 'zh') initLang = 'zh';
+      applyLang(initLang === 'en' ? 'en' : 'zh');
+
+      let initTheme = 'light';
+      try {
+        initTheme = localStorage.getItem('easychat-theme') ||
+          (window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+      } catch (e) {}
+      applyTheme(initTheme === 'dark' ? 'dark' : 'light');
+
+      langToggle.addEventListener('click', () => applyLang(root.lang === 'en' ? 'zh' : 'en'));
+      themeToggle.addEventListener('click', () => applyTheme(root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark'));
+    })();
+  </script>
+</body>
+</html>

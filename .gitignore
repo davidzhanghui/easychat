@@ -46,3 +46,7 @@ dist/
 *.xcuserdata
 *.ipa
 *.dmg
+
+# Deployment tool caches
+.wrangler/
+.vercel/

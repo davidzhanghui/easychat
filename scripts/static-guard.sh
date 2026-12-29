@@ -32,8 +32,9 @@ while IFS= read -r line; do
   [[ -n "$line" ]] && FILES+=("$line")
 done < <(collect_files)
 
-# 1. 禁提交文件与大文件检查（> 2 MiB）
+# 1. 禁提交文件与大文件检查（普通文件 > 2 MiB，宣传视频 > 15 MiB）
 MAX_FILE_BYTES=$((2 * 1024 * 1024))
+MAX_PROMO_VIDEO_BYTES=$((15 * 1024 * 1024))
 if ((${#FILES[@]} > 0)); then
   for f in "${FILES[@]}"; do
     [[ ! -e "$f" ]] && continue
@@ -50,8 +51,14 @@ if ((${#FILES[@]} > 0)); then
 
     if [[ -f "$f" ]]; then
       size=$(wc -c < "$f" | tr -d ' ')
-      if (( size > MAX_FILE_BYTES )); then
-        fail "文件超过 2 MiB 上限 ($size bytes): $f"
+      limit=$MAX_FILE_BYTES
+      case "$f" in
+        docs/assets/*-promo.mp4)
+          limit=$MAX_PROMO_VIDEO_BYTES
+          ;;
+      esac
+      if (( size > limit )); then
+        fail "文件超过大小上限 ($size bytes > $limit bytes): $f"
       fi
     fi
   done

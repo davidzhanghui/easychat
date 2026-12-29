@@ -113,4 +113,43 @@ final class LibSignalRealTests: XCTestCase {
         throw XCTSkip("LibSignalClient not linked in this build configuration")
         #endif
     }
+
+    func testDeleteSessionClearsPeerRatchetAndAllowsReEstablish() async throws {
+        #if canImport(LibSignalClient)
+        let alice = try LibSignalSessionAdapter(localMailboxID: "alice-del")
+        let bob = try LibSignalSessionAdapter(localMailboxID: "bob-del")
+        let bobBundle1 = try await bob.generatePublishedBundle()
+        try await alice.establishSession(with: bobBundle1)
+
+        var aliceHas = await alice.hasSession(for: "bob-del")
+        XCTAssertTrue(aliceHas)
+
+        let c1 = try await alice.encrypt(plaintext: Data("before-delete".utf8), for: "bob-del")
+        let p1 = try await bob.decrypt(ciphertext: c1, from: "alice-del")
+        XCTAssertEqual(String(data: p1, encoding: .utf8), "before-delete")
+
+        await alice.deleteSession(for: "bob-del")
+        aliceHas = await alice.hasSession(for: "bob-del")
+        XCTAssertFalse(aliceHas)
+
+        // 删除后不能继续加密，必须重新建链
+        do {
+            _ = try await alice.encrypt(plaintext: Data("should-fail".utf8), for: "bob-del")
+            XCTFail("删除会话后应无法继续使用旧会话加密")
+        } catch {}
+
+        // 模拟对方重新配对（甚至更换身份密钥）后可重新建链通信
+        let bobNew = try LibSignalSessionAdapter(localMailboxID: "bob-del")
+        let bobBundle2 = try await bobNew.generatePublishedBundle()
+        try await alice.establishSession(with: bobBundle2)
+        aliceHas = await alice.hasSession(for: "bob-del")
+        XCTAssertTrue(aliceHas)
+
+        let c2 = try await alice.encrypt(plaintext: Data("after-re-pair".utf8), for: "bob-del")
+        let p2 = try await bobNew.decrypt(ciphertext: c2, from: "alice-del")
+        XCTAssertEqual(String(data: p2, encoding: .utf8), "after-re-pair")
+        #else
+        throw XCTSkip("LibSignalClient not linked in this build configuration")
+        #endif
+    }
 }

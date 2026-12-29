@@ -20,6 +20,10 @@ public final class VoiceRecorder: NSObject {
     }
 
     public func startRecording() throws {
+        guard !isRecording else { return }
+        player?.stop()
+        player = nil
+        playingMessageID = nil
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
@@ -34,10 +38,15 @@ public final class VoiceRecorder: NSObject {
             AVNumberOfChannelsKey: 1,
             AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue,
         ]
-        let rec = try AVAudioRecorder(url: url, settings: settings)
-        rec.record()
-        recorder = rec
         recordingURL = url
+        do {
+            let rec = try AVAudioRecorder(url: url, settings: settings)
+            recorder = rec
+            guard rec.record() else { throw CocoaError(.fileWriteUnknown) }
+        } catch {
+            cancelRecording()
+            throw error
+        }
         startTime = Date()
         recordingDuration = 0
         isRecording = true
@@ -52,27 +61,20 @@ public final class VoiceRecorder: NSObject {
     }
 
     public func stopRecording() -> (data: Data, duration: TimeInterval)? {
-        timer?.invalidate()
-        timer = nil
+        defer { cancelRecording() }
+        guard recorder?.isRecording == true else { return nil }
         recorder?.stop()
         recorder = nil
-        isRecording = false
-
-        guard let url = recordingURL, let data = try? Data(contentsOf: url) else {
+        guard let url = recordingURL, let data = try? Data(contentsOf: url), !data.isEmpty else {
             return nil
         }
-        let dur = max(1, recordingDuration)
-        try? FileManager.default.removeItem(at: url)
-        recordingURL = nil
-        #if os(iOS)
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        #endif
-        return (data, dur)
+        return (data, max(1, recordingDuration))
     }
 
     public func cancelRecording() {
         timer?.invalidate()
         timer = nil
+        startTime = nil
         recorder?.stop()
         recorder = nil
         isRecording = false
@@ -87,6 +89,7 @@ public final class VoiceRecorder: NSObject {
     }
 
     public func togglePlayback(messageID: String, data: Data) {
+        guard !isRecording else { return }
         if playingMessageID == messageID {
             player?.stop()
             player = nil

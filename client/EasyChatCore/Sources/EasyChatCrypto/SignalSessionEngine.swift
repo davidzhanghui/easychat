@@ -185,6 +185,11 @@ private final class PersistentLibSignalStore: IdentityKeyStore, PreKeyStore, Sig
         return session.hasCurrentState
     }
 
+    func deleteSession(for address: ProtocolAddress) {
+        sessionMap.removeValue(forKey: address)
+        publicKeys.removeValue(forKey: address)
+    }
+
     func identityKeyPair(context: StoreContext) throws -> IdentityKeyPair {
         privateKey
     }
@@ -342,6 +347,14 @@ public actor LibSignalSessionAdapter: SignalSessionEngine {
             return false
         }
         return store.hasUsableSession(for: addr)
+    }
+
+    /// 移除指定联系人的 Signal 会话与已保存身份公钥（删除联系人时调用，便于日后重新配对建链）。
+    public func deleteSession(for peerMailboxID: String) {
+        guard let addr = try? ProtocolAddress(name: peerMailboxID, deviceId: 1) else {
+            return
+        }
+        store.deleteSession(for: addr)
     }
 
     /// 生成可上传的真实 Signal PQXDH 预密钥包（含 Kyber1024 后量子预密钥及可选一批 One-Time PreKeys）。
@@ -514,6 +527,8 @@ public actor LibSignalSessionAdapter: SignalSessionEngine {
         false
     }
 
+    public func deleteSession(for peerMailboxID: String) {}
+
     public func generatePublishedBundle(oneTimeKeyCount: Int = 1) throws -> (bundle: SignalPreKeyBundle, oneTimePreKeys: [(id: Int64, publicKey: Data)]) {
         throw SignalEngineError.libSignalUnavailable
     }
@@ -545,6 +560,11 @@ public actor ContractSignalSessionEngine: SignalSessionEngine {
 
     public func installTestSharedKey(_ key: Data, for peerMailboxID: String) {
         sharedKeys[peerMailboxID] = SymmetricKey(data: key)
+    }
+
+    public func deleteSession(for peerMailboxID: String) {
+        sharedKeys.removeValue(forKey: peerMailboxID)
+        sendCounters.removeValue(forKey: peerMailboxID)
     }
 
     public func establishSession(with bundle: SignalPreKeyBundle) async throws {

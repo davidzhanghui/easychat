@@ -10,7 +10,7 @@ import AppKit
 /// Stitch「记录导出与迁移」视图（本机总览 + 局域网近场换机 + `.ecbk` 口令加密备份导出/分享/导入）。
 public struct BackupMigrationView: View {
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.locale) private var locale
     @Bindable var store: AppStore
 
     @State private var passphrase: String = ""
@@ -28,7 +28,21 @@ public struct BackupMigrationView: View {
     }
 
     public var body: some View {
-        NavigationStack {
+        scrollContent
+            .fileImporter(isPresented: $showImporter, allowedContentTypes: [.data]) { result in
+                guard case .success(let url) = result else { return }
+                pendingImport = url
+                confirmRestore = true
+            }
+            .alert("确认替换本机数据？", isPresented: $confirmRestore, presenting: pendingImport) { url in
+                Button("取消", role: .cancel) {}
+                Button("替换并恢复", role: .destructive) { Task { await handleImport(url: url) } }
+            } message: { _ in
+                Text("恢复会替换本机身份、联系人、消息和附件。请使用最新备份，先停止旧设备上的轻聊，之后只在本机使用此身份。")
+            }
+    }
+
+    private var scrollContent: some View {
             ScrollView {
                 VStack(spacing: 16) {
                     // 本机全部聊天记录汇总卡（对齐 Stitch BackupMigrationMobile）
@@ -249,7 +263,7 @@ public struct BackupMigrationView: View {
                         }
 
                         if let feedbackText {
-                            Text(feedbackText)
+                            Text(verbatim: feedbackText)
                                 .font(.caption)
                                 .foregroundStyle(feedbackIsError ? EasyChatTheme.danger(scheme) : EasyChatTheme.sage(scheme))
                                 .fixedSize(horizontal: false, vertical: true)
@@ -260,34 +274,12 @@ public struct BackupMigrationView: View {
                     .overlay(RoundedRectangle(cornerRadius: EasyChatTheme.cardRadius).stroke(EasyChatTheme.outline(scheme), lineWidth: 1))
                 }
                 .padding(20)
+                .frame(maxWidth: EasyChatTheme.settingsContentMaxWidth)
+                .frame(maxWidth: .infinity)
             }
             .scrollDismissesKeyboard(.interactively)
             .keyboardDismissToolbar()
             .background(EasyChatTheme.background(scheme))
-            .navigationTitle("记录导出与迁移")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                }
-                ToolbarItem(placement: .automatic) {
-                    LocalStatusPill("不经云端", icon: "wifi", compact: true)
-                }
-            }
-        }
-        #if os(macOS)
-        .frame(minWidth: 500, minHeight: 580)
-        #endif
-        .fileImporter(isPresented: $showImporter, allowedContentTypes: [.data]) { result in
-            guard case .success(let url) = result else { return }
-            pendingImport = url
-            confirmRestore = true
-        }
-        .alert("确认替换本机数据？", isPresented: $confirmRestore, presenting: pendingImport) { url in
-            Button("取消", role: .cancel) {}
-            Button("替换并恢复", role: .destructive) { Task { await handleImport(url: url) } }
-        } message: { _ in
-            Text("恢复会替换本机身份、联系人、消息和附件。请使用最新备份，先停止旧设备上的轻聊，之后只在本机使用此身份。")
-        }
     }
 
     private func prepareExport() async {
@@ -305,27 +297,27 @@ public struct BackupMigrationView: View {
             let panel = NSSavePanel()
             panel.nameFieldStringValue = name
             panel.canCreateDirectories = true
-            panel.prompt = "导出备份"
+            panel.prompt = L("导出备份", locale: locale)
             guard panel.runModal() == .OK, let dst = panel.url else {
                 return
             }
             try data.write(to: dst, options: .atomic)
             exportedFileURL = dst
-            feedbackText = "已导出加密备份：\(dst.lastPathComponent)（\(formatByteSize(Int64(data.count)))）"
+            feedbackText = LF("已导出加密备份：%@（%@）", locale: locale, dst.lastPathComponent, formatByteSize(Int64(data.count)))
             #else
             let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
                 ?? FileManager.default.temporaryDirectory
             let dst = docs.appendingPathComponent(name)
             try data.write(to: dst, options: .atomic)
             exportedFileURL = dst
-            feedbackText = "已生成加密备份（\(formatByteSize(Int64(data.count)))），可点上方「分享/保存」存至文件或隔空投送。"
+            feedbackText = LF("已生成加密备份（%@），可点上方「分享/保存」存至文件或隔空投送。", locale: locale, formatByteSize(Int64(data.count)))
             #endif
         } catch VaultError.operationsInProgress {
             feedbackIsError = true
-            feedbackText = "正在同步消息或传输附件，请稍后重试。"
+            feedbackText = L("正在同步消息或传输附件，请稍后重试。", locale: locale)
         } catch {
             feedbackIsError = true
-            feedbackText = "导出失败：\(error.localizedDescription)"
+            feedbackText = LF("导出失败：%@", locale: locale, error.localizedDescription)
         }
     }
 
@@ -339,13 +331,13 @@ public struct BackupMigrationView: View {
         do {
             let data = try Data(contentsOf: url)
             try await store.importEncryptedBackup(data: data, passphrase: passphrase)
-            feedbackText = "恢复成功，本机记录已同步更新。"
+            feedbackText = L("恢复成功，本机记录已同步更新。", locale: locale)
         } catch VaultError.operationsInProgress {
             feedbackIsError = true
-            feedbackText = "正在同步消息或传输附件，请稍后重试。"
+            feedbackText = L("正在同步消息或传输附件，请稍后重试。", locale: locale)
         } catch {
             feedbackIsError = true
-            feedbackText = "导入失败（请确认口令正确且文件未被篡改）：\(error.localizedDescription)"
+            feedbackText = LF("导入失败（请确认口令正确且文件未被篡改）：%@", locale: locale, error.localizedDescription)
         }
     }
 }

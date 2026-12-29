@@ -1,12 +1,17 @@
 import EasyChatDomain
 import SwiftUI
 
-/// Stitch「本机存储与中转设置」视图（分段占比条、单聊快捷清理、多选批量删除、一键清全部媒体缓存、中转测速与 TLS 固定）。
+/// 设置 Tab 中的「中转节点」与「存储与缓存」两个分页（分段占比条、单聊快捷清理、多选批量删除、一键清全部媒体缓存、中转测速与 TLS 固定）。
 public struct StorageSettingsView: View {
+    public enum Section: Sendable {
+        case relay
+        case storage
+    }
+
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.locale) private var locale
     @Bindable var store: AppStore
-    var embedded: Bool = false
+    var section: Section
 
     @State private var selectedCategory: StorageCategory = .all
     @State private var selectedIDs: Set<String> = []
@@ -17,33 +22,13 @@ public struct StorageSettingsView: View {
     @State private var pinDraft: String = ""
     @State private var isChecking = false
 
-    public init(store: AppStore, embedded: Bool = false) {
+    public init(store: AppStore, section: Section) {
         self.store = store
-        self.embedded = embedded
+        self.section = section
     }
 
     public var body: some View {
-        Group {
-            if embedded {
-                content
-            } else {
-                NavigationStack {
-                    content
-                        .navigationTitle("本机存储与中转设置")
-                        .toolbar {
-                            ToolbarItem(placement: .cancellationAction) {
-                                Button("关闭") { dismiss() }
-                            }
-                            ToolbarItem(placement: .automatic) {
-                                LocalStatusPill("云端 0 B", compact: true)
-                            }
-                        }
-                }
-                #if os(macOS)
-                .frame(minWidth: 540, minHeight: 620)
-                #endif
-            }
-        }
+        content
         .onAppear {
             urlDraft = store.serverURLInput
             pinDraft = store.pinnedCertSHA256Input
@@ -56,7 +41,7 @@ public struct StorageSettingsView: View {
                 Task { await store.purgeStorage(conversationIDs: ids, category: selectedCategory) }
             }
         } message: {
-            Text("已选 \(selectedIDs.count) 位联系人的「\(selectedCategory.displayName)」本地缓存（共 \(formatByteSize(selectedBytes))）。仅从本机加密库彻底移除，服务端无任何副本，删除后无法恢复。")
+            Text("已选 \(selectedIDs.count) 位联系人的「\(selectedCategory.localizedName(locale: locale))」本地缓存（共 \(formatByteSize(selectedBytes))）。仅从本机加密库彻底移除，服务端无任何副本，删除后无法恢复。")
         }
         .alert("清理单聊本地缓存？", isPresented: Binding(
             get: { singlePurgeTarget != nil },
@@ -70,7 +55,7 @@ public struct StorageSettingsView: View {
                 Task { await store.purgeStorage(conversationIDs: [id], category: selectedCategory) }
             }
         } message: { target in
-            Text("将永久删除与「\(target.displayName)」的「\(selectedCategory.displayName)」本地缓存（\(formatByteSize(target.bytes(for: selectedCategory)))）。服务端无副本，删除后无法恢复。")
+            Text("将永久删除与「\(target.displayName)」的「\(selectedCategory.localizedName(locale: locale))」本地缓存（\(formatByteSize(target.bytes(for: selectedCategory)))）。服务端无副本，删除后无法恢复。")
         }
         .alert("一键清理全部本地媒体缓存？", isPresented: $showConfirmPurgeAllMedia) {
             Button("取消", role: .cancel) {}
@@ -112,24 +97,18 @@ public struct StorageSettingsView: View {
     private var content: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if embedded {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("本机存储与中转设置")
-                            .font(.headline.weight(.bold))
-                            .foregroundStyle(EasyChatTheme.textPrimary(scheme))
-                        Text("管理当前单聊缓存及服务端瞬时中转规则。")
-                            .font(.caption)
-                            .foregroundStyle(EasyChatTheme.textSecondary(scheme))
-                    }
-                    .padding(.bottom, 2)
+                switch section {
+                case .relay:
+                    relayNodeCard
+                case .storage:
+                    storageBreakdownCard
+                    perConversationCleanupCard
+                    bottomActionsSection
                 }
-
-                relayNodeCard
-                storageBreakdownCard
-                perConversationCleanupCard
-                bottomActionsSection
             }
-            .padding(16)
+            .padding(20)
+            .frame(maxWidth: EasyChatTheme.settingsContentMaxWidth)
+            .frame(maxWidth: .infinity)
         }
         .scrollDismissesKeyboard(.interactively)
         .keyboardDismissToolbar()
@@ -171,7 +150,7 @@ public struct StorageSettingsView: View {
                     Text("服务端消息留存")
                         .font(.caption2)
                         .foregroundStyle(EasyChatTheme.textSecondary(scheme))
-                    Text("0 B · 签收即销毁")
+                    Text("0 KB · 签收即销毁")
                         .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(EasyChatTheme.sage(scheme))
                         .lineLimit(1)
@@ -241,10 +220,6 @@ public struct StorageSettingsView: View {
                     .foregroundStyle(EasyChatTheme.danger(scheme))
                     .fixedSize(horizontal: false, vertical: true)
             }
-
-            Text("R2 桶：\(store.nodeStatus.r2Bucket) · 切片 10 MB · 视频 ≤ 200 MB / 非视频 ≤ 50 MB · 最长暂存 48h")
-                .font(.caption2)
-                .foregroundStyle(EasyChatTheme.textSecondary(scheme))
         }
         .padding(14)
         .background(EasyChatTheme.card(scheme), in: RoundedRectangle(cornerRadius: EasyChatTheme.cardRadius))
@@ -345,21 +320,8 @@ public struct StorageSettingsView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(EasyChatTheme.textPrimary(scheme))
                 Spacer()
-                if !embedded && !selectedIDs.isEmpty {
+                if !selectedIDs.isEmpty {
                     batchDeletePill
-                }
-            }
-
-            if embedded && !selectedIDs.isEmpty {
-                HStack {
-                    batchDeletePill
-                    Spacer()
-                    Button("取消全选") {
-                        selectedIDs.removeAll()
-                    }
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(EasyChatTheme.textSecondary(scheme))
-                    .buttonStyle(.plain)
                 }
             }
 
@@ -370,7 +332,7 @@ public struct StorageSettingsView: View {
                         Button {
                             selectedCategory = cat
                         } label: {
-                            Text(cat.displayName)
+                            Text(verbatim: cat.localizedName(locale: locale))
                                 .font(.caption.weight(.semibold))
                                 .padding(.horizontal, 11)
                                 .padding(.vertical, 6)
@@ -444,16 +406,14 @@ public struct StorageSettingsView: View {
                     Image(systemName: checked ? "checkmark.circle.fill" : "circle")
                         .font(.body)
                         .foregroundStyle(checked ? EasyChatTheme.brandTerracotta(scheme) : EasyChatTheme.textSecondary(scheme))
-                    if !embedded {
-                        AvatarBadge(name: usage.displayName, size: 34)
-                    }
+                    AvatarBadge(name: usage.displayName, size: 34)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(isCurrent ? "\(usage.displayName)（当前会话）" : usage.displayName)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(EasyChatTheme.textPrimary(scheme))
                             .lineLimit(1)
                             .truncationMode(.tail)
-                        Text("\(formatByteSize(bytes)) · \(usage.summaryText)")
+                        Text(verbatim: "\(formatByteSize(bytes)) · \(usage.localizedSummaryText(locale: locale))")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(EasyChatTheme.textSecondary(scheme))
                             .lineLimit(1)
@@ -478,7 +438,7 @@ public struct StorageSettingsView: View {
             }
             .buttonStyle(.plain)
             .disabled(bytes <= 0)
-            .accessibilityLabel("清理 \(usage.displayName) 的\(selectedCategory.displayName)缓存")
+            .accessibilityLabel("清理 \(usage.displayName) 的\(selectedCategory.localizedName(locale: locale))缓存")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -489,19 +449,6 @@ public struct StorageSettingsView: View {
 
     private var bottomActionsSection: some View {
         VStack(spacing: 10) {
-            Button {
-                store.activeSheet = .backupMigration
-            } label: {
-                Label("导出记录与换机迁移", systemImage: "externaldrive.badge.timemachine")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 11)
-                    .foregroundStyle(EasyChatTheme.textPrimary(scheme))
-                    .background(EasyChatTheme.surface(scheme), in: Capsule())
-                    .overlay(Capsule().stroke(EasyChatTheme.outline(scheme), lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-
             Button {
                 showConfirmPurgeAllMedia = true
             } label: {

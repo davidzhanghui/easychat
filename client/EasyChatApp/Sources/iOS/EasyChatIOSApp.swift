@@ -11,6 +11,7 @@ struct EasyChatIOSApp: App {
         WindowGroup {
             RootIOSView(store: store)
                 .preferredColorScheme(store.preferredColorScheme)
+                .environment(\.locale, store.locale)
                 .task {
                     await store.bootstrap()
                 }
@@ -26,7 +27,6 @@ struct EasyChatIOSApp: App {
 private struct RootIOSView: View {
     @Environment(\.colorScheme) private var scheme
     @Bindable var store: AppStore
-    @State private var path: [String] = []
 
     var body: some View {
         ZStack {
@@ -38,49 +38,25 @@ private struct RootIOSView: View {
                 } else if store.identitySecrets == nil {
                     OnboardingView(store: store)
                 } else {
-                    NavigationStack(path: $path) {
-                        ChatListView(store: store, isDesktopSidebar: false) { contact in
-                            Task {
-                                await store.selectConversation(contact.mailboxID)
-                                path.append(contact.mailboxID)
-                            }
-                        }
-                        .toolbar(.hidden, for: .navigationBar)
-                        .navigationDestination(for: String.self) { mailboxID in
-                            if let contact = store.contacts.first(where: { $0.mailboxID == mailboxID }) {
-                                ChatRoomView(
-                                    store: store,
-                                    contact: contact,
-                                    showBackButton: true,
-                                    onBack: {
-                                        if !path.isEmpty {
-                                            path.removeLast()
-                                        }
-                                    }
-                                )
-                                .toolbar(.hidden, for: .navigationBar)
-                                .background(EnableInteractivePopGesture())
-                            }
-                        }
-                    }
+                    mainTabs
                 }
             }
 
             StatusToastOverlay(message: $store.statusBanner)
         }
         .sheet(item: $store.activeSheet) { modal in
-            switch modal {
-            case .addContact:
-                AddContactView(store: store)
-            case .storageSettings:
-                StorageSettingsView(store: store)
-            case .backupMigration:
-                BackupMigrationView(store: store)
-            case .previewImage(let msg):
-                MediaPreviewView(store: store, message: msg)
-            case .previewFile(let msg):
-                FilePreviewView(store: store, message: msg)
+            Group {
+                switch modal {
+                case .addContact:
+                    AddContactView(store: store)
+                case .previewImage(let msg):
+                    MediaPreviewView(store: store, message: msg)
+                case .previewFile(let msg):
+                    FilePreviewView(store: store, message: msg)
+                }
             }
+            .environment(\.locale, store.locale)
+            .preferredColorScheme(store.preferredColorScheme)
         }
         .alert("提示", isPresented: Binding(
             get: { store.errorBanner != nil },
@@ -89,6 +65,113 @@ private struct RootIOSView: View {
             Button("确定", role: .cancel) { store.errorBanner = nil }
         } message: {
             Text(store.errorBanner ?? "")
+        }
+    }
+
+    private var mainTabs: some View {
+        TabView(selection: $store.selectedTab) {
+            chatsTab
+                .tabItem { Label("聊天", systemImage: "bubble.left.and.bubble.right.fill") }
+                .badge(store.totalUnreadCount)
+                .tag(AppStore.MainTab.chats)
+
+            contactsTab
+                .tabItem { Label("通讯录", systemImage: "person.2.fill") }
+                .tag(AppStore.MainTab.contacts)
+
+            settingsTab
+                .tabItem { Label("设置", systemImage: "gearshape.fill") }
+                .tag(AppStore.MainTab.settings)
+        }
+        .tint(EasyChatTheme.brandTerracotta(scheme))
+    }
+
+    // MARK: - 聊天 Tab
+
+    private var chatsTab: some View {
+        NavigationStack(path: $store.chatPath) {
+            ConversationListView(store: store) { contact in
+                Task { await store.openChat(with: contact.mailboxID) }
+            }
+            .navigationTitle(chatsTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { addContactToolbarItem(systemImage: "plus.circle") }
+            .navigationDestination(for: AppStore.ChatRoute.self) { route in
+                switch route {
+                case .conversation(let mailboxID):
+                    if let contact = store.contact(for: mailboxID) {
+                        ChatRoomView(
+                            store: store,
+                            contact: contact,
+                            showBackButton: true,
+                            onBack: { if !store.chatPath.isEmpty { store.chatPath.removeLast() } },
+                            onShowInfo: { store.chatPath.append(.info(mailboxID)) }
+                        )
+                        .toolbar(.hidden, for: .navigationBar)
+                        .toolbar(.hidden, for: .tabBar)
+                        .background(EnableInteractivePopGesture())
+                    }
+                case .info(let mailboxID):
+                    if let contact = store.contact(for: mailboxID) {
+                        ContactDetailView(store: store, contact: contact, context: .chatInfo)
+                            .toolbar(.hidden, for: .tabBar)
+                    }
+                }
+            }
+        }
+        .onChange(of: store.chatPath) { _, path in
+            // 退出聊天页后不再视为「正在查看」，新消息重新计入未读
+            if !path.contains(where: { if case .conversation = $0 { return true } else { return false } }) {
+                store.selectedConversationID = nil
+            }
+        }
+    }
+
+    private var chatsTitle: Text {
+        let unread = store.totalUnreadCount
+        return unread > 0 ? Text("轻聊(\(unread))") : Text("轻聊")
+    }
+
+    // MARK: - 通讯录 Tab
+
+    private var contactsTab: some View {
+        NavigationStack(path: $store.contactsPath) {
+            ContactsListView(store: store) { contact in
+                store.contactsPath.append(contact.mailboxID)
+            }
+            .navigationTitle("通讯录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { addContactToolbarItem(systemImage: "person.badge.plus") }
+            .navigationDestination(for: String.self) { mailboxID in
+                if let contact = store.contact(for: mailboxID) {
+                    ContactDetailView(store: store, contact: contact, context: .contacts)
+                }
+            }
+        }
+    }
+
+    // MARK: - 设置 Tab
+
+    private var settingsTab: some View {
+        NavigationStack(path: $store.settingsPath) {
+            SettingsRootView(store: store)
+                .navigationTitle("设置")
+                .navigationBarTitleDisplayMode(.inline)
+                .navigationDestination(for: AppStore.SettingsPane.self) { pane in
+                    SettingsPaneView(store: store, pane: pane)
+                }
+        }
+    }
+
+    private func addContactToolbarItem(systemImage: String) -> some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Button {
+                store.activeSheet = .addContact
+            } label: {
+                Image(systemName: systemImage)
+                    .font(.body.weight(.medium))
+            }
+            .accessibilityLabel(Text("添加联系人"))
         }
     }
 }

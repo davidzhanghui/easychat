@@ -125,12 +125,21 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    UI["iOS / macOS SwiftUI App (后续壳工程)"] --> T["EasyChatTransport<br/>Outbox / 补拉 / 分片规划"]
+    UI["iOS / macOS SwiftUI App (EasyChatApp)"] --> T["EasyChatTransport<br/>Outbox / 补拉 / 分片规划"]
     T --> C["EasyChatCrypto<br/>SignalSessionEngine / 分片 AEAD / 安全指纹"]
-    T --> S["EasyChatStorage<br/>LocalMessageStore (生产接 SQLCipher)"]
-    C --> D["EasyChatDomain<br/>配额常量 / 模型 / 错误定义 (零依赖)"]
+    T --> S["EasyChatStorage<br/>EncryptedVaultStore (AES-256-GCM)"]
+    C --> D["EasyChatDomain<br/>配额常量 / 模型 / ContactIndex (零依赖)"]
     S --> D
 ```
+
+### 客户端信息架构（仿微信三 Tab + 会话/联系人解耦）
+
+- **iOS 端**：底部 `TabView` 分为 **聊天 / 通讯录 / 设置** 三个 Tab，各自持有独立 `NavigationStack`；聊天页进入后隐藏底部 TabBar 并保留右滑返回手势；聊天与通讯录右上角均支持添加联系人。
+- **macOS 端**：最左固定宽度图标导航栏（头像 / 聊天 / 通讯录 / 设置，宽 76pt 避让红绿灯）+ 中栏列表（会话 / 联系人 / 设置分类）+ 右侧详情区；移除原右侧常驻存储面板。
+- **会话与联系人解耦**：`EncryptedVaultStore` 索引增加可选字段 `hiddenConversationIDs`（兼容旧索引）；删除聊天会物理删除本地消息与加密附件、清零未读并隐藏会话，同时保留联系人与 Signal 会话；收发新消息或从通讯录点击「发消息」会自动恢复会话可见。删除联系人则原子移除联系人、聊天记录、附件以及对应 Signal 会话状态。
+- **多语言与外观**：使用 String Catalog（`Localizable.xcstrings`，源语言 `zh-Hans` + `en`）结合应用内 `.lproj` Bundle 解析与 `.environment(\.locale, ...)` 实现即时语言切换；外观支持 `跟随系统 / 浅色 / 深色` 三态持久化。
+
+详见 [ADR-0007](adr/0007-wechat-layout-and-conversation-decoupling.md)。
 
 ### 服务端（`server/`）
 

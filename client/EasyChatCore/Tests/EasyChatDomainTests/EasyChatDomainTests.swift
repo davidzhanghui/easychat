@@ -81,4 +81,24 @@ final class EasyChatDomainTests: XCTestCase {
         let dark = MarkdownHTMLRenderer.renderDocument(markdown: "# 暗黑", isDark: true)
         XCTAssertTrue(dark.contains("#131411"))
     }
+
+    func testFormatByteSizeUsesKBMinimumAndIntegersAbove1KB() {
+        XCTAssertEqual(formatByteSize(0), "0 KB")
+        XCTAssertEqual(formatByteSize(-10), "0 KB")
+        XCTAssertEqual(formatByteSize(54), "0.05 KB")
+        XCTAssertEqual(formatByteSize(59), "0.06 KB")
+        XCTAssertEqual(formatByteSize(144), "0.14 KB")
+        XCTAssertEqual(formatByteSize(512), "0.50 KB")
+        XCTAssertEqual(formatByteSize(1018), "0.99 KB")
+        XCTAssertEqual(formatByteSize(1020), "1 KB")
+        XCTAssertEqual(formatByteSize(1023), "1 KB")
+        XCTAssertEqual(formatByteSize(1024), "1 KB")
+        XCTAssertEqual(formatByteSize(165_888), "162 KB")
+        XCTAssertEqual(formatByteSize(1024 * 1024 - 1), "1 MB")
+        XCTAssertEqual(formatByteSize(1024 * 1024), "1 MB")
+        XCTAssertEqual(formatByteSize(3_250_585), "3 MB")
+        XCTAssertEqual(formatByteSize(200 * 1024 * 1024), "200 MB")
+        XCTAssertEqual(formatByteSize(1024 * 1024 * 1024), "1 GB")
+        XCTAssertEqual(formatByteSize(1_610_612_736), "2 GB")
+    }
 }

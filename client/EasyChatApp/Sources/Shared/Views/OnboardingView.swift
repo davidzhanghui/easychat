@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 /// Stitch「本地身份创建」（手机端单列 & macOS 端双栏居中卡片自适应，支持首屏直接从 `.ecbk` 恢复）。
 public struct OnboardingView: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.locale) private var locale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var store: AppStore
 
@@ -409,7 +410,7 @@ public struct OnboardingView: View {
                     .overlay(Capsule().stroke(EasyChatTheme.outline(scheme), lineWidth: 1))
 
                 if let restoreError {
-                    Text(restoreError)
+                    Text(verbatim: restoreError)
                         .font(.caption)
                         .foregroundStyle(EasyChatTheme.danger(scheme))
                 }
@@ -481,9 +482,9 @@ public struct OnboardingView: View {
             try await store.importEncryptedBackup(data: data, passphrase: restorePassphrase)
             showRestoreSheet = false
         } catch VaultError.operationsInProgress {
-            restoreError = "正在同步消息或传输附件，请稍后重试。"
+            restoreError = L("正在同步消息或传输附件，请稍后重试。", locale: locale)
         } catch {
-            restoreError = "恢复失败：请确认口令正确且 .ecbk 文件完整（\(error.localizedDescription)）"
+            restoreError = LF("恢复失败：请确认口令正确且 .ecbk 文件完整（%@）", locale: locale, error.localizedDescription)
         }
     }
 

@@ -79,6 +79,12 @@ final class EasyChatCryptoTests: XCTestCase {
         let p2 = try await bob.decrypt(ciphertext: c2, from: "bob")
         XCTAssertEqual(p1, secret)
         XCTAssertEqual(p2, secret)
+
+        await alice.deleteSession(for: "bob")
+        do {
+            _ = try await alice.encrypt(plaintext: secret, for: "bob")
+            XCTFail("expected sessionNotEstablished after deleteSession")
+        } catch SignalEngineError.sessionNotEstablished {}
     }
 
     func testSliceEncodedStreamBoundarySizes() throws {

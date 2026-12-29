@@ -48,6 +48,7 @@ public enum QRImageDecoder {
 /// 跨平台实时摄像头扫描配对二维码弹窗（iOS & macOS）。
 public struct CameraQRScannerSheet: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.locale) private var locale
     @Environment(\.dismiss) private var dismiss
 
     let onScanned: (String) -> Void
@@ -84,7 +85,7 @@ public struct CameraQRScannerSheet: View {
                         .shadow(color: .black.opacity(0.45), radius: 12)
                         .accessibilityHidden(true)
                     Spacer()
-                    Text(statusMessage)
+                    Text(verbatim: L(statusMessage, locale: locale))
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)

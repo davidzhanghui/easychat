@@ -9,19 +9,31 @@ import AppKit
 import UniformTypeIdentifiers
 #endif
 
-/// Stitch「添加联系人」（iOS 单列 & macOS 双栏对称卡片、自定义本地备注名、离线警示、二维码扫码与图片识别）。
+/// 「添加联系人」弹窗（iOS 顶部双页签分流免滚动；macOS 精简双栏对称卡片，支持扫码、图片识别与剪贴板粘贴）。
 public struct AddContactView: View {
+    private enum Mode: Hashable {
+        case addPeer
+        case myCode
+    }
+
+    private enum InputField: Hashable {
+        case code
+        case alias
+    }
+
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.locale) private var locale
     @Environment(\.dismiss) private var dismiss
     @Bindable var store: AppStore
 
+    @State private var mode: Mode = .addPeer
     @State private var peerCodeInput: String = ""
     @State private var localAliasInput: String = ""
-    @State private var copiedCode = false
-    @State private var copiedFingerprint = false
     @State private var showScanner = false
     @State private var scannerHint: String?
+    @State private var scannerHintIsError = false
     @State private var isPairing = false
+    @FocusState private var focusedField: InputField?
     #if os(iOS)
     @State private var selectedPhotoItem: PhotosPickerItem?
     #endif
@@ -35,50 +47,21 @@ public struct AddContactView: View {
     }
 
     public var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 18) {
-                    LocalStatusPill("一方扫码或输码 · 自动完成双向加密配对")
-
-                    if store.lastPairCodeIsOfflinePreview {
-                        offlineWarningBanner
-                    }
-
-                    #if os(macOS)
-                    HStack(alignment: .top, spacing: 18) {
-                        myPairingCodeCard
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                        peerPairingCard
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    }
-                    .fixedSize(horizontal: false, vertical: true)
-                    #else
-                    myPairingCodeCard
-                    peerPairingCard
-                    #endif
-
-                    fingerprintCard
-                }
-                .padding(20)
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .keyboardDismissToolbar()
-            .background(EasyChatTheme.background(scheme))
-            .navigationTitle("添加联系人")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                }
-            }
+        Group {
+            #if os(macOS)
+            macOSContent
+            #else
+            iOSContent
+            #endif
         }
-        #if os(macOS)
-        .frame(minWidth: 740, minHeight: 520)
-        #endif
         .sheet(isPresented: $showScanner) {
             CameraQRScannerSheet { code in
                 peerCodeInput = code
-                scannerHint = "已识别二维码并自动填充：\(code)"
+                scannerHintIsError = false
+                scannerHint = LF("已识别二维码并自动填充：%@", locale: locale, code)
             }
+            .environment(\.locale, locale)
+            .preferredColorScheme(store.preferredColorScheme)
         }
         #if os(iOS)
         .onChange(of: selectedPhotoItem) { _, newItem in
@@ -87,9 +70,11 @@ public struct AddContactView: View {
                 if let data = try? await newItem.loadTransferable(type: Data.self),
                    let code = QRImageDecoder.decodeFirstCode(from: data) {
                     peerCodeInput = code
-                    scannerHint = "已从图片识别并填充：\(code)"
+                    scannerHintIsError = false
+                    scannerHint = LF("已从图片识别并填充：%@", locale: locale, code)
                 } else {
-                    scannerHint = "未在所选图片中识别到有效的 EasyChat 连接码"
+                    scannerHintIsError = true
+                    scannerHint = L("未在所选图片中识别到有效的 EasyChat 连接码", locale: locale)
                 }
                 selectedPhotoItem = nil
             }
@@ -103,6 +88,114 @@ public struct AddContactView: View {
         }
     }
 
+    // MARK: - iOS 双页签分流布局
+
+    #if os(iOS)
+    private var iOSContent: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Picker("添加方式", selection: $mode) {
+                    Text("添加对方").tag(Mode.addPeer)
+                    Text("我的连接码").tag(Mode.myCode)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 10)
+                .onChange(of: mode) { _, newMode in
+                    if newMode == .myCode {
+                        focusedField = nil
+                    }
+                }
+
+                ScrollView {
+                    VStack(spacing: 16) {
+                        if store.lastPairCodeIsOfflinePreview {
+                            offlineWarningBanner
+                        }
+
+                        if mode == .addPeer {
+                            peerPairingCard
+                            Text("只需一方扫码或输码，双方将自动完成双向端到端加密配对。")
+                                .font(.caption2)
+                                .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 12)
+                        } else {
+                            MyPairingCodeCard(store: store, qrSize: 184)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                    .padding(.bottom, 20)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .keyboardDismissToolbar()
+            }
+            .background(EasyChatTheme.background(scheme))
+            .navigationTitle("添加联系人")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+    #endif
+
+    // MARK: - macOS 双栏桌面弹窗
+
+    #if os(macOS)
+    private var macOSContent: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("添加联系人")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(EasyChatTheme.textPrimary(scheme))
+                    Text("一方扫码或输码，自动完成双向端到端加密配对")
+                        .font(.caption)
+                        .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+                }
+                Spacer()
+                Button("关闭") { dismiss() }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(EasyChatTheme.textPrimary(scheme))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(EasyChatTheme.surface(scheme), in: Capsule())
+                    .overlay(Capsule().stroke(EasyChatTheme.outline(scheme), lineWidth: 1))
+                    .buttonStyle(.plain)
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+
+            Divider().overlay(EasyChatTheme.outline(scheme))
+
+            ScrollView {
+                VStack(spacing: 16) {
+                    if store.lastPairCodeIsOfflinePreview {
+                        offlineWarningBanner
+                    }
+
+                    HStack(alignment: .top, spacing: 16) {
+                        peerPairingCard
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        MyPairingCodeCard(store: store, qrSize: 164)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(20)
+            }
+        }
+        .background(EasyChatTheme.background(scheme))
+        .frame(minWidth: 700, idealWidth: 740, minHeight: 450, idealHeight: 480)
+    }
+    #endif
+
     // MARK: - 离线警示横条
 
     private var offlineWarningBanner: some View {
@@ -114,13 +207,13 @@ public struct AddContactView: View {
                 Text("当前未连接中转节点，下方仅为离线示例码")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(EasyChatTheme.onDangerContainer(scheme))
-                Text("请先在「本机存储与中转设置」中确认节点地址与 TLS 证书指纹，连通后再刷新生成真实连接码。")
+                Text("请先在「设置 › 中转节点」中确认节点地址与 TLS 证书指纹，连通后再刷新生成真实连接码。")
                     .font(.caption2)
                     .foregroundStyle(EasyChatTheme.onDangerContainer(scheme).opacity(0.9))
             }
             Spacer(minLength: 6)
             Button("去设置") {
-                store.activeSheet = .storageSettings
+                store.openSettings(.relay)
             }
             .font(.caption.weight(.semibold))
             .foregroundStyle(EasyChatTheme.onDangerContainer(scheme))
@@ -133,179 +226,146 @@ public struct AddContactView: View {
         .background(EasyChatTheme.dangerContainer(scheme), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    // MARK: - 我的连接码卡片
-
-    private var myPairingCodeCard: some View {
-        VStack(spacing: 14) {
-            HStack {
-                Text("我的临时连接码")
-                    .font(.headline)
-                    .foregroundStyle(EasyChatTheme.textPrimary(scheme))
-                Spacer()
-                Button {
-                    copiedCode = false
-                    Task {
-                        await store.ensureRelayConnected()
-                        await store.generatePairingCode()
-                    }
-                } label: {
-                    Label("刷新", systemImage: "arrow.clockwise")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(EasyChatTheme.primary(scheme))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("刷新临时连接码")
-            }
-
-            if let code = store.lastPairCode {
-                if let qr = QRCodeRenderer.makeImage(from: code) {
-                    qr
-                        .interpolation(.none)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 156, height: 156)
-                        .padding(12)
-                        .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
-                        .opacity(store.lastPairCodeIsOfflinePreview ? 0.45 : 1.0)
-                }
-
-                HStack(spacing: 10) {
-                    Text(code)
-                        .font(.callout.weight(.bold).monospaced())
-                        .foregroundStyle(EasyChatTheme.textPrimary(scheme))
-                        .textSelection(.enabled)
-                    Spacer()
-                    Button {
-                        copyToPasteboard(code)
-                        copiedCode = true
-                        Task {
-                            try? await Task.sleep(for: .seconds(2))
-                            copiedCode = false
-                        }
-                    } label: {
-                        Text(copiedCode ? "已复制" : "复制连接码")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .foregroundStyle(EasyChatTheme.onPrimaryContainer(scheme))
-                            .background(EasyChatTheme.primaryContainer(scheme), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(store.lastPairCodeIsOfflinePreview)
-                    .opacity(store.lastPairCodeIsOfflinePreview ? 0.45 : 1.0)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(EasyChatTheme.surfaceLow(scheme), in: Capsule())
-                .overlay(Capsule().stroke(EasyChatTheme.outline(scheme), lineWidth: 1))
-            } else {
-                ProgressView("正在生成临时连接码…")
-                    .padding(.vertical, 32)
-            }
-
-            Text("对方扫码或输入此连接码后，双方会自动完成加密握手，无需二次互加。")
-                .font(.caption2)
-                .foregroundStyle(EasyChatTheme.textSecondary(scheme))
-                .multilineTextAlignment(.center)
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(EasyChatTheme.card(scheme), in: RoundedRectangle(cornerRadius: EasyChatTheme.cardRadius))
-        .overlay(RoundedRectangle(cornerRadius: EasyChatTheme.cardRadius).stroke(EasyChatTheme.outline(scheme), lineWidth: 1))
-    }
-
     // MARK: - 添加对方连接码卡片
 
     private var peerPairingCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("输入或扫描对方连接码")
+        VStack(alignment: .leading, spacing: 14) {
+            #if os(macOS)
+            Text("添加对方")
                 .font(.headline)
                 .foregroundStyle(EasyChatTheme.textPrimary(scheme))
+            #endif
 
             HStack(spacing: 10) {
                 Button {
                     scannerHint = nil
+                    scannerHintIsError = false
+                    focusedField = nil
                     showScanner = true
                 } label: {
-                    Label("扫码填充", systemImage: "qrcode.viewfinder")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .foregroundStyle(EasyChatTheme.primary(scheme))
-                        .background(EasyChatTheme.surfaceLow(scheme), in: Capsule())
-                        .overlay(Capsule().stroke(EasyChatTheme.outline(scheme), lineWidth: 1))
+                    quickActionLabel("扫一扫", systemImage: "qrcode.viewfinder")
                 }
                 .buttonStyle(.plain)
 
                 #if os(iOS)
-                let pickerFg = EasyChatTheme.primary(scheme)
-                let pickerBg = EasyChatTheme.surfaceLow(scheme)
-                let pickerStroke = EasyChatTheme.outline(scheme)
+                let tileFg = EasyChatTheme.primary(scheme)
+                let tileBg = EasyChatTheme.surfaceLow(scheme)
+                let tileStroke = EasyChatTheme.outline(scheme)
                 PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
                     Label("从图片识别", systemImage: "photo")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .foregroundStyle(pickerFg)
-                        .background(pickerBg, in: Capsule())
-                        .overlay(Capsule().stroke(pickerStroke, lineWidth: 1))
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .foregroundStyle(tileFg)
+                        .background(tileBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(tileStroke, lineWidth: 1))
+                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 #else
                 Button {
                     pickImageAndDecodeMacOS()
                 } label: {
-                    Label("从图片识别", systemImage: "photo")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .foregroundStyle(EasyChatTheme.primary(scheme))
-                        .background(EasyChatTheme.surfaceLow(scheme), in: Capsule())
-                        .overlay(Capsule().stroke(EasyChatTheme.outline(scheme), lineWidth: 1))
+                    quickActionLabel("从图片识别", systemImage: "photo")
                 }
                 .buttonStyle(.plain)
                 #endif
             }
 
-            VStack(alignment: .leading, spacing: 5) {
-                Text("对方临时连接码")
+            VStack(alignment: .leading, spacing: 6) {
+                Text("对方连接码")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(EasyChatTheme.textSecondary(scheme))
-                TextField("粘贴对方发来的 EC-XXXX-XXXX", text: $peerCodeInput)
-                    .textFieldStyle(.plain)
-                    .font(.system(.body, design: .monospaced))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(EasyChatTheme.surfaceLow(scheme), in: Capsule())
-                    .overlay(Capsule().stroke(EasyChatTheme.outline(scheme), lineWidth: 1))
+
+                HStack(spacing: 8) {
+                    TextField("粘贴或输入 EC-XXXX-XXXX", text: $peerCodeInput)
+                        .textFieldStyle(.plain)
+                        .font(.system(.body, design: .monospaced))
+                        .focused($focusedField, equals: .code)
+                        #if os(iOS)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .submitLabel(.next)
+                        #endif
+                        .onSubmit { focusedField = .alias }
+
+                    if peerCodeInput.isEmpty {
+                        Button("粘贴") {
+                            pasteCodeFromClipboard()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(EasyChatTheme.primary(scheme))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(EasyChatTheme.card(scheme), in: Capsule())
+                        .overlay(Capsule().stroke(EasyChatTheme.outline(scheme), lineWidth: 1))
+                        .buttonStyle(.plain)
+                    } else {
+                        Button {
+                            peerCodeInput = ""
+                            scannerHint = nil
+                            scannerHintIsError = false
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.body)
+                                .foregroundStyle(EasyChatTheme.textSecondary(scheme).opacity(0.65))
+                                .frame(minWidth: 28, minHeight: 28)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清空连接码")
+                    }
+                }
+                .padding(.leading, 12)
+                .padding(.trailing, 8)
+                .frame(minHeight: 44)
+                .background(EasyChatTheme.surfaceLow(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(
+                            focusedField == .code
+                                ? EasyChatTheme.primary(scheme).opacity(0.65)
+                                : EasyChatTheme.outline(scheme),
+                            lineWidth: 1
+                        )
+                )
+
+                if let scannerHint {
+                    Text(verbatim: scannerHint)
+                        .font(.caption2)
+                        .foregroundStyle(scannerHintIsError ? EasyChatTheme.danger(scheme) : EasyChatTheme.sage(scheme))
+                }
             }
 
-            VStack(alignment: .leading, spacing: 5) {
-                Text("本地备注名称（仅自己可见，可选）")
+            VStack(alignment: .leading, spacing: 6) {
+                Text("备注名称（选填）")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(EasyChatTheme.textSecondary(scheme))
-                TextField("例如：林夏 · 手机端", text: $localAliasInput)
+                TextField("仅自己可见，如：林夏", text: $localAliasInput)
                     .textFieldStyle(.plain)
                     .font(.subheadline)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(EasyChatTheme.surfaceLow(scheme), in: Capsule())
-                    .overlay(Capsule().stroke(EasyChatTheme.outline(scheme), lineWidth: 1))
+                    .focused($focusedField, equals: .alias)
+                    #if os(iOS)
+                    .submitLabel(.done)
+                    #endif
+                    .onSubmit { triggerPairing() }
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .background(EasyChatTheme.surfaceLow(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(
+                                focusedField == .alias
+                                    ? EasyChatTheme.primary(scheme).opacity(0.65)
+                                    : EasyChatTheme.outline(scheme),
+                                lineWidth: 1
+                            )
+                    )
             }
 
-            if let scannerHint {
-                Text(scannerHint)
-                    .font(.caption2)
-                    .foregroundStyle(EasyChatTheme.sage(scheme))
-            }
+            Spacer(minLength: 0)
 
             Button {
-                guard canPair else { return }
-                isPairing = true
-                Task {
-                    await store.claimPairingCode(peerCodeInput, localAlias: localAliasInput)
-                    isPairing = false
-                }
+                triggerPairing()
             } label: {
                 HStack(spacing: 6) {
                     if isPairing {
@@ -313,11 +373,10 @@ public struct AddContactView: View {
                             .controlSize(.small)
                             .tint(EasyChatTheme.onPrimaryContainer(scheme))
                     }
-                    Text(isPairing ? "正在完成双向加密配对…" : "发起双向加密配对并保存至本机")
+                    Text(isPairing ? "正在配对…" : "立即配对")
                         .font(.subheadline.weight(.semibold))
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity, minHeight: 44)
                 .foregroundStyle(canPair ? EasyChatTheme.onPrimaryContainer(scheme) : EasyChatTheme.textSecondary(scheme))
                 .background(
                     canPair ? EasyChatTheme.primaryContainer(scheme) : EasyChatTheme.surfaceHigh(scheme),
@@ -333,44 +392,46 @@ public struct AddContactView: View {
         .overlay(RoundedRectangle(cornerRadius: EasyChatTheme.cardRadius).stroke(EasyChatTheme.outline(scheme), lineWidth: 1))
     }
 
-    // MARK: - 本机安全指纹卡片
+    private func quickActionLabel(_ title: LocalizedStringKey, systemImage: String) -> some View {
+        Label(title, systemImage: systemImage)
+            .font(.subheadline.weight(.semibold))
+            #if os(iOS)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            #else
+            .frame(maxWidth: .infinity, minHeight: 38)
+            #endif
+            .foregroundStyle(EasyChatTheme.primary(scheme))
+            .background(EasyChatTheme.surfaceLow(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(EasyChatTheme.outline(scheme), lineWidth: 1))
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
 
-    private var fingerprintCard: some View {
-        let fp = store.localFingerprintDisplay()
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("本机公钥安全指纹")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(EasyChatTheme.onSageContainer(scheme))
-                Spacer()
-                Button {
-                    copyToPasteboard(fp)
-                    copiedFingerprint = true
-                    Task {
-                        try? await Task.sleep(for: .seconds(2))
-                        copiedFingerprint = false
-                    }
-                } label: {
-                    Text(copiedFingerprint ? "已复制" : "复制指纹")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(EasyChatTheme.primary(scheme))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(EasyChatTheme.card(scheme), in: Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-            Text(fp)
-                .font(.callout.weight(.semibold).monospaced())
-                .foregroundStyle(EasyChatTheme.textPrimary(scheme))
-                .textSelection(.enabled)
-            Text("配对后联系人密钥仅存于本机，线下或语音核对指纹可防止服务端中间人替换公钥。")
-                .font(.caption2)
-                .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+    private func pasteCodeFromClipboard() {
+        let raw = easyChatReadPasteboardString()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !raw.isEmpty else {
+            scannerHintIsError = true
+            scannerHint = L("剪贴板暂无文本", locale: locale)
+            return
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(EasyChatTheme.sageContainer(scheme).opacity(scheme == .dark ? 0.35 : 0.45), in: RoundedRectangle(cornerRadius: 12))
+        if let extracted = PairingCodeParser.extractCode(from: raw) {
+            peerCodeInput = extracted
+            scannerHintIsError = false
+            scannerHint = LF("已从剪贴板填入：%@", locale: locale, extracted)
+        } else {
+            peerCodeInput = raw
+            scannerHint = nil
+            scannerHintIsError = false
+        }
+    }
+
+    private func triggerPairing() {
+        guard canPair else { return }
+        focusedField = nil
+        isPairing = true
+        Task {
+            await store.claimPairingCode(peerCodeInput, localAlias: localAliasInput)
+            isPairing = false
+        }
     }
 
     #if os(macOS)
@@ -385,19 +446,12 @@ public struct AddContactView: View {
         }
         if let code = QRImageDecoder.decodeFirstCode(from: data) {
             peerCodeInput = code
-            scannerHint = "已从图片识别并填充：\(code)"
+            scannerHintIsError = false
+            scannerHint = LF("已从图片识别并填充：%@", locale: locale, code)
         } else {
-            scannerHint = "未在所选图片中识别到有效的 EasyChat 连接码"
+            scannerHintIsError = true
+            scannerHint = L("未在所选图片中识别到有效的 EasyChat 连接码", locale: locale)
         }
     }
     #endif
-
-    private func copyToPasteboard(_ text: String) {
-        #if os(iOS)
-        UIPasteboard.general.string = text
-        #else
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        #endif
-    }
 }

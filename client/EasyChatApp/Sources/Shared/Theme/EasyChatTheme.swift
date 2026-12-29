@@ -101,6 +101,7 @@ public enum EasyChatTheme {
     public static let bubbleTailRadius: CGFloat = 4
     public static let cardRadius: CGFloat = 16
     public static let sheetRadius: CGFloat = 24
+    public static let settingsContentMaxWidth: CGFloat = 640
 
     public static func bubbleShape(isOutgoing: Bool) -> UnevenRoundedRectangle {
         UnevenRoundedRectangle(
@@ -125,12 +126,18 @@ public extension Color {
 /// 鼠尾草绿本地隐私状态胶囊（如「云端 0 B · 签收即销毁」）。
 public struct LocalStatusPill: View {
     @Environment(\.colorScheme) private var scheme
-    let text: String
+    let content: Text
     var icon: String = "checkmark.shield.fill"
     var compact: Bool = false
 
-    public init(_ text: String, icon: String = "checkmark.shield.fill", compact: Bool = false) {
-        self.text = text
+    public init(_ text: LocalizedStringKey, icon: String = "checkmark.shield.fill", compact: Bool = false) {
+        self.content = Text(text)
+        self.icon = icon
+        self.compact = compact
+    }
+
+    public init(verbatim text: String, icon: String = "checkmark.shield.fill", compact: Bool = false) {
+        self.content = Text(verbatim: text)
         self.icon = icon
         self.compact = compact
     }
@@ -139,7 +146,7 @@ public struct LocalStatusPill: View {
         HStack(spacing: 5) {
             Image(systemName: icon)
                 .font(.caption2.weight(.semibold))
-            Text(text)
+            content
                 .font((compact ? Font.caption2 : Font.caption).weight(.semibold))
                 .monospacedDigit()
                 .lineLimit(1)
@@ -156,14 +163,14 @@ public struct LocalStatusPill: View {
 public struct CircleIconButton: View {
     @Environment(\.colorScheme) private var scheme
     let systemImage: String
-    let label: String
+    let label: LocalizedStringKey
     var foreground: Color? = nil
     var background: Color? = nil
     let action: () -> Void
 
     public init(
         systemImage: String,
-        label: String,
+        label: LocalizedStringKey,
         foreground: Color? = nil,
         background: Color? = nil,
         action: @escaping () -> Void
@@ -192,8 +199,8 @@ public struct CircleIconButton: View {
                 #endif
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(label)
-        .help(label)
+        .accessibilityLabel(Text(label))
+        .help(Text(label))
     }
 }
 
@@ -217,7 +224,7 @@ public struct StatusToastOverlay: View {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(EasyChatTheme.onSageContainer(scheme))
-                        Text(text)
+                        Text(verbatim: text)
                             .font(.footnote.weight(.medium))
                             .foregroundStyle(EasyChatTheme.onSageContainer(scheme))
                             .lineLimit(2)
@@ -308,46 +315,56 @@ public struct AvatarBadge: View {
     }
 }
 
-/// 语义化日期/时间格式化器（遵循简体中文习惯）。
+/// 语义化日期/时间格式化器（支持简体中文与英文）。
 public enum EasyChatTimeFormat {
-    public static func listTimestamp(_ date: Date, now: Date = Date()) -> String {
+    public static func listTimestamp(_ date: Date, now: Date = Date(), locale: Locale = .autoupdatingCurrent) -> String {
         let cal = Calendar.current
         if cal.isDateInToday(date) {
             return hhmm(date)
         }
         if cal.isDateInYesterday(date) {
-            return "昨天"
+            return L("昨天", locale: locale)
         }
+        let english = isEnglishLocale(locale)
         if let days = cal.dateComponents([.day], from: date, to: now).day, days >= 0, days < 7 {
-            let weekdays = ["", "周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+            let zhWeekdays = ["", "周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+            let enWeekdays = ["", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+            let weekdays = english ? enWeekdays : zhWeekdays
             let idx = cal.component(.weekday, from: date)
             if idx >= 1 && idx < weekdays.count {
                 return weekdays[idx]
             }
         }
         let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.locale = english ? Locale(identifier: "en_US_POSIX") : Locale(identifier: "zh_CN")
         if cal.component(.year, from: date) == cal.component(.year, from: now) {
-            formatter.dateFormat = "M/d"
+            formatter.dateFormat = english ? "MMM d" : "M/d"
         } else {
-            formatter.dateFormat = "yy/M/d"
+            formatter.dateFormat = english ? "yy/M/d" : "yy/M/d"
         }
         return formatter.string(from: date)
     }
 
-    public static func roomHeaderDate(_ date: Date, now: Date = Date()) -> String {
+    public static func roomHeaderDate(_ date: Date, now: Date = Date(), locale: Locale = .autoupdatingCurrent) -> String {
         let cal = Calendar.current
         if cal.isDateInToday(date) {
-            return "今天 \(hhmm(date))"
+            return LF("今天 %@", locale: locale, hhmm(date))
         }
         if cal.isDateInYesterday(date) {
-            return "昨天 \(hhmm(date))"
+            return LF("昨天 %@", locale: locale, hhmm(date))
         }
+        let english = isEnglishLocale(locale)
         let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = cal.component(.year, from: date) == cal.component(.year, from: now)
-            ? "M月d日 HH:mm"
-            : "yyyy年M月d日 HH:mm"
+        formatter.locale = english ? Locale(identifier: "en_US_POSIX") : Locale(identifier: "zh_CN")
+        if english {
+            formatter.dateFormat = cal.component(.year, from: date) == cal.component(.year, from: now)
+                ? "MMM d, HH:mm"
+                : "MMM d, yyyy HH:mm"
+        } else {
+            formatter.dateFormat = cal.component(.year, from: date) == cal.component(.year, from: now)
+                ? "M月d日 HH:mm"
+                : "yyyy年M月d日 HH:mm"
+        }
         return formatter.string(from: date)
     }
 

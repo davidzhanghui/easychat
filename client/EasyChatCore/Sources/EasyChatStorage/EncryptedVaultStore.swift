@@ -8,6 +8,7 @@ public enum VaultError: Error, Sendable, Equatable {
     case staleSignalState
     case invalidPath
     case attachmentNotFound
+    case contactNotFound
 }
 
 private struct VaultIndexSnapshot: Codable, Sendable {
@@ -20,6 +21,10 @@ private struct VaultIndexSnapshot: Codable, Sendable {
     var ratchetSnapshotsData: Data?
     var signalStateData: Data?
     var attachmentGeneration: UUID?
+    /// 已从聊天列表删除、但联系人保留的会话（可选字段，兼容旧索引）。
+    var hiddenConversationIDs: Set<String>?
+    /// 已显式删除的联系人邮箱 ID（用于拒收其重发握手与及时 ACK 销毁残留密文）。
+    var deletedContactMailboxIDs: Set<String>?
 }
 
 /// 本地零明文加密仓库：
@@ -136,12 +141,18 @@ public actor EncryptedVaultStore: LocalMessageStore {
 
     /// 只允许从当前版本提交。消息、未读数与会话状态一起原子写入同一份索引。
     public func commitSignalState(_ data: Data, replacing expected: Data?,
-                                  incoming: ChatMessage? = nil, incrementUnread: Bool = false) throws {
+                                  incoming: ChatMessage? = nil, incrementUnread: Bool = false,
+                                  requireExistingContact: Bool = false) throws {
         guard snapshot.signalStateData == expected else { throw VaultError.staleSignalState }
         let previous = snapshot
         snapshot.signalStateData = data
         do {
             if let incoming {
+                if requireExistingContact {
+                    guard snapshot.contacts.contains(where: { $0.mailboxID == incoming.conversationID }) else {
+                        throw VaultError.contactNotFound
+                    }
+                }
                 guard !hasMessage(msgID: incoming.msgID) else { throw VaultError.staleSignalState }
                 try appendChatMessage(incoming, incrementUnread: incrementUnread)
             } else {
@@ -171,13 +182,19 @@ public actor EncryptedVaultStore: LocalMessageStore {
         snapshot.contacts.first { $0.mailboxID == mailboxID }
     }
 
+    public func isDeletedContact(_ mailboxID: String) -> Bool {
+        snapshot.deletedContactMailboxIDs?.contains(mailboxID) == true
+    }
+
     public func upsertContact(_ contact: ContactRecord) throws {
+        let previous = snapshot
         if let idx = snapshot.contacts.firstIndex(where: { $0.mailboxID == contact.mailboxID }) {
             snapshot.contacts[idx] = contact
         } else {
             snapshot.contacts.append(contact)
         }
-        try persistIndex()
+        snapshot.deletedContactMailboxIDs?.remove(contact.mailboxID)
+        do { try persistIndex() } catch { snapshot = previous; throw error }
     }
 
     public func markConversationRead(_ mailboxID: String) throws {
@@ -215,8 +232,11 @@ public actor EncryptedVaultStore: LocalMessageStore {
     }
 
     public func appendChatMessage(_ message: ChatMessage, incrementUnread: Bool = false) throws {
+        let previous = snapshot
         if !snapshot.messages.contains(where: { $0.msgID == message.msgID }) {
             snapshot.messages.append(message)
+            // 新消息（收或发）使已删除的会话自动回到聊天列表
+            snapshot.hiddenConversationIDs?.remove(message.conversationID)
         }
         if incrementUnread, let idx = snapshot.contacts.firstIndex(where: { $0.mailboxID == message.conversationID }) {
             let old = snapshot.contacts[idx]
@@ -230,13 +250,147 @@ public actor EncryptedVaultStore: LocalMessageStore {
                 addedAt: old.addedAt
             )
         }
-        try persistIndex()
+        do { try persistIndex() } catch { snapshot = previous; throw error }
     }
 
     public func updateChatMessageState(msgID: String, state: MessageDeliveryState) throws {
         guard let idx = snapshot.messages.firstIndex(where: { $0.msgID == msgID }) else { return }
         snapshot.messages[idx].state = state
         try persistIndex()
+    }
+
+    // MARK: - 会话与联系人解耦（删除聊天 / 删除联系人）
+
+    /// 已从聊天列表删除、联系人仍保留的会话 ID。
+    public func hiddenConversationIDs() -> Set<String> {
+        snapshot.hiddenConversationIDs ?? []
+    }
+
+    /// 删除聊天：物理删除该会话全部本地消息与加密附件、清零未读并从聊天列表隐藏；
+    /// 保留联系人与 Signal 会话状态。索引先落盘成功后再删除文件，失败时内存状态回滚。
+    @discardableResult
+    public func deleteConversation(mailboxID: String) throws -> Int64 {
+        guard snapshot.contacts.contains(where: { $0.mailboxID == mailboxID }) else { return 0 }
+        let previous = snapshot
+        let removed = removeMessagesFromSnapshot(conversationID: mailboxID)
+        resetUnread(mailboxID)
+        var hidden = snapshot.hiddenConversationIDs ?? []
+        hidden.insert(mailboxID)
+        snapshot.hiddenConversationIDs = hidden
+        do { try persistIndex() } catch { snapshot = previous; throw error }
+        removeAttachmentFiles(removed)
+        return Self.byteCount(of: removed)
+    }
+
+    /// 主动打开已删除的会话（如从通讯录「发消息」）时恢复其在聊天列表中的可见性。
+    public func unhideConversation(mailboxID: String) throws {
+        guard snapshot.hiddenConversationIDs?.contains(mailboxID) == true else { return }
+        let previous = snapshot
+        snapshot.hiddenConversationIDs?.remove(mailboxID)
+        do { try persistIndex() } catch { snapshot = previous; throw error }
+    }
+
+    /// 删除联系人：移除联系人、其全部本地消息与加密附件、隐藏标记并记入已删除集合。
+    /// 若传入 `updatedSignalState`，则在同一个原子索引写入中校验 `replacing` 并更新 Signal 状态。
+    @discardableResult
+    public func deleteContact(
+        mailboxID: String,
+        updatedSignalState: Data? = nil,
+        replacing expectedSignalState: Data? = nil
+    ) throws -> Int64 {
+        if updatedSignalState != nil {
+            guard snapshot.signalStateData == expectedSignalState else {
+                throw VaultError.staleSignalState
+            }
+        }
+        guard snapshot.contacts.contains(where: { $0.mailboxID == mailboxID }) else { return 0 }
+        let previous = snapshot
+        let removed = removeMessagesFromSnapshot(conversationID: mailboxID)
+        snapshot.contacts.removeAll { $0.mailboxID == mailboxID }
+        snapshot.hiddenConversationIDs?.remove(mailboxID)
+        var deleted = snapshot.deletedContactMailboxIDs ?? []
+        deleted.insert(mailboxID)
+        snapshot.deletedContactMailboxIDs = deleted
+        if let updatedSignalState {
+            snapshot.signalStateData = updatedSignalState
+        }
+        do { try persistIndex() } catch { snapshot = previous; throw error }
+        removeAttachmentFiles(removed)
+        return Self.byteCount(of: removed)
+    }
+
+    /// 清理未被当前任何消息引用的单个加密附件文件（拒绝路径穿越与子目录）。
+    public func deleteUnreferencedAttachment(relativePath: String) {
+        guard Self.isSafeAttachmentFileName(relativePath) else { return }
+        let isReferenced = snapshot.messages.contains { $0.content.attachment?.localRelativePath == relativePath }
+        guard !isReferenced else { return }
+        let baseStd = attachmentsDirectory.standardizedFileURL
+        let targetURL = attachmentsDirectory.appendingPathComponent(relativePath)
+        guard targetURL.standardizedFileURL.deletingLastPathComponent() == baseStd else { return }
+        try? FileManager.default.removeItem(at: targetURL)
+    }
+
+    private func removeMessagesFromSnapshot(conversationID: String) -> [ChatMessage] {
+        var removed: [ChatMessage] = []
+        snapshot.messages.removeAll { msg in
+            guard msg.conversationID == conversationID else { return false }
+            removed.append(msg)
+            return true
+        }
+        return removed
+    }
+
+    private func resetUnread(_ mailboxID: String) {
+        guard let idx = snapshot.contacts.firstIndex(where: { $0.mailboxID == mailboxID }) else { return }
+        let old = snapshot.contacts[idx]
+        guard old.unreadCount != 0 else { return }
+        snapshot.contacts[idx] = ContactRecord(
+            mailboxID: old.mailboxID,
+            displayName: old.displayName,
+            ed25519PublicKey: old.ed25519PublicKey,
+            keyAgreementPublicKey: old.keyAgreementPublicKey,
+            deliveryToken: old.deliveryToken,
+            unreadCount: 0,
+            addedAt: old.addedAt
+        )
+    }
+
+    /// 仅允许附件目录内的单层 `.ecblob` 文件名，拒绝 `.`、`..`、路径分隔符与空字节。
+    private static func isSafeAttachmentFileName(_ rel: String) -> Bool {
+        !rel.isEmpty
+            && rel != "."
+            && rel != ".."
+            && rel.hasSuffix(".ecblob")
+            && rel != ".ecblob"
+            && !rel.contains("/")
+            && !rel.contains("\\")
+            && !rel.contains("\0")
+            && !rel.contains("..")
+            && (rel as NSString).lastPathComponent == rel
+    }
+
+    private func removeAttachmentFiles(_ messages: [ChatMessage]) {
+        let fm = FileManager.default
+        let stillReferenced = Set(snapshot.messages.compactMap { $0.content.attachment?.localRelativePath })
+        let baseStd = attachmentsDirectory.standardizedFileURL
+        for msg in messages {
+            guard let att = msg.content.attachment else { continue }
+            let rel = att.localRelativePath
+            guard Self.isSafeAttachmentFileName(rel), !stillReferenced.contains(rel) else { continue }
+            let targetURL = attachmentsDirectory.appendingPathComponent(rel)
+            guard targetURL.standardizedFileURL.deletingLastPathComponent() == baseStd else { continue }
+            try? fm.removeItem(at: targetURL)
+        }
+    }
+
+    private static func byteCount(of messages: [ChatMessage]) -> Int64 {
+        messages.reduce(into: Int64(0)) { total, msg in
+            if let att = msg.content.attachment {
+                total += att.sizeBytes
+            } else if case .text(let s) = msg.content {
+                total += Int64(s.utf8.count)
+            }
+        }
     }
 
     // MARK: - 加密附件读写（ECVB1 4 MiB 流式分块加密，向下兼容旧单块格式）
@@ -316,7 +470,7 @@ public actor EncryptedVaultStore: LocalMessageStore {
     }
 
     public func readEncryptedAttachment(relativePath: String) throws -> Data {
-        guard !relativePath.isEmpty, !relativePath.contains(".."), !relativePath.contains("/") else {
+        guard Self.isSafeAttachmentFileName(relativePath) else {
             throw VaultError.invalidPath
         }
         let url = attachmentsDirectory.appendingPathComponent(relativePath)
@@ -344,7 +498,7 @@ public actor EncryptedVaultStore: LocalMessageStore {
 
     /// 流式解密本地加密附件至指定临时文件（兼容 ECVB1 与旧单块格式）。
     public func decryptAttachment(relativePath: String, toFile destinationURL: URL) throws {
-        guard !relativePath.isEmpty, !relativePath.contains(".."), !relativePath.contains("/") else {
+        guard Self.isSafeAttachmentFileName(relativePath) else {
             throw VaultError.invalidPath
         }
         let url = attachmentsDirectory.appendingPathComponent(relativePath)
@@ -497,8 +651,8 @@ public actor EncryptedVaultStore: LocalMessageStore {
     }
 
     public func purgeLocalData(conversationIDs: Set<String>, category: StorageCategory) throws -> Int64 {
-        let fm = FileManager.default
-        var removedBytes: Int64 = 0
+        let previous = snapshot
+        var removed: [ChatMessage] = []
         var kept: [ChatMessage] = []
         kept.reserveCapacity(snapshot.messages.count)
 
@@ -507,28 +661,17 @@ public actor EncryptedVaultStore: LocalMessageStore {
                 kept.append(msg)
                 continue
             }
-            let shouldRemove: Bool
-            if category == .all {
-                shouldRemove = true
-            } else {
-                shouldRemove = (msg.content.storageCategory == category)
-            }
-
+            let shouldRemove = (category == .all) || (msg.content.storageCategory == category)
             if shouldRemove {
-                if let att = msg.content.attachment {
-                    removedBytes += att.sizeBytes
-                    let url = attachmentsDirectory.appendingPathComponent(att.localRelativePath)
-                    try? fm.removeItem(at: url)
-                } else if case .text(let s) = msg.content {
-                    removedBytes += Int64(s.utf8.count)
-                }
+                removed.append(msg)
             } else {
                 kept.append(msg)
             }
         }
         snapshot.messages = kept
-        try persistIndex()
-        return removedBytes
+        do { try persistIndex() } catch { snapshot = previous; throw error }
+        removeAttachmentFiles(removed)
+        return Self.byteCount(of: removed)
     }
 
     /// 删除单条本地消息及其关联的本机加密附件文件（不触及服务端，服务端本就零留存）。
@@ -536,46 +679,31 @@ public actor EncryptedVaultStore: LocalMessageStore {
         guard let idx = snapshot.messages.firstIndex(where: { $0.msgID == msgID }) else {
             return 0
         }
+        let previous = snapshot
         let target = snapshot.messages.remove(at: idx)
-        var removedBytes: Int64 = 0
-        if let att = target.content.attachment {
-            removedBytes = att.sizeBytes
-            if !att.localRelativePath.isEmpty,
-               !att.localRelativePath.contains(".."),
-               !att.localRelativePath.contains("/") {
-                let url = attachmentsDirectory.appendingPathComponent(att.localRelativePath)
-                try? FileManager.default.removeItem(at: url)
-            }
-        } else if case .text(let s) = target.content {
-            removedBytes = Int64(s.utf8.count)
-        }
-        try persistIndex()
-        return removedBytes
+        do { try persistIndex() } catch { snapshot = previous; throw error }
+        removeAttachmentFiles([target])
+        return Self.byteCount(of: [target])
     }
 
     /// 一键清理全部会话的本地媒体缓存（图片、视频、语音、文档），保留纯文本对话与联系人。
     public func purgeAllMediaCache() throws -> Int64 {
-        let fm = FileManager.default
-        var removedBytes: Int64 = 0
+        let previous = snapshot
+        var removed: [ChatMessage] = []
         var kept: [ChatMessage] = []
         kept.reserveCapacity(snapshot.messages.count)
 
         for msg in snapshot.messages {
-            if let att = msg.content.attachment {
-                removedBytes += att.sizeBytes
-                if !att.localRelativePath.isEmpty,
-                   !att.localRelativePath.contains(".."),
-                   !att.localRelativePath.contains("/") {
-                    let url = attachmentsDirectory.appendingPathComponent(att.localRelativePath)
-                    try? fm.removeItem(at: url)
-                }
+            if msg.content.attachment != nil {
+                removed.append(msg)
             } else {
                 kept.append(msg)
             }
         }
         snapshot.messages = kept
-        try persistIndex()
-        return removedBytes
+        do { try persistIndex() } catch { snapshot = previous; throw error }
+        removeAttachmentFiles(removed)
+        return Self.byteCount(of: removed)
     }
 
     // MARK: - 备份导出与导入
@@ -595,12 +723,14 @@ public actor EncryptedVaultStore: LocalMessageStore {
             messages: snapshot.messages,
             lastAckedSeq: snapshot.lastAckedSeq,
             signalStateData: snapshot.signalStateData,
-            attachmentDataBase64: blobs
+            attachmentDataBase64: blobs,
+            hiddenConversationIDs: (snapshot.hiddenConversationIDs ?? []).sorted()
         )
     }
 
     public func importBackupPayload(_ payload: BackupArchivePayload) throws {
-        guard payload.schemaVersion == 2, let state = payload.signalStateData, !state.isEmpty else {
+        guard BackupArchivePayload.supportedSchemaVersions.contains(payload.schemaVersion),
+              let state = payload.signalStateData, !state.isEmpty else {
             throw VaultError.decryptionFailed
         }
         let referenced = Set(payload.messages.compactMap { $0.content.attachment?.localRelativePath })
@@ -614,7 +744,7 @@ public actor EncryptedVaultStore: LocalMessageStore {
         do {
             let key = try requireKey()
             for (relPath, b64) in payload.attachmentDataBase64 {
-                guard relPath.hasSuffix(".ecblob"), !relPath.contains("/"), !relPath.contains(".."),
+                guard Self.isSafeAttachmentFileName(relPath),
                       let data = Data(base64Encoded: b64) else { throw VaultError.invalidPath }
                 let cipher = try Self.encrypt(data, key: key, aad: "easychat-blob|\(relPath)")
                 try cipher.write(to: staging.appendingPathComponent(relPath), options: .atomic)
@@ -626,6 +756,10 @@ public actor EncryptedVaultStore: LocalMessageStore {
             snapshot.signalStateData = state
             snapshot.ratchetSnapshotsData = nil
             snapshot.attachmentGeneration = generation
+            snapshot.deletedContactMailboxIDs = nil
+            let knownContacts = Set(payload.contacts.map(\.mailboxID))
+            let hidden = Set(payload.hiddenConversationIDs ?? []).intersection(knownContacts)
+            snapshot.hiddenConversationIDs = hidden.isEmpty ? nil : hidden
             try persistIndex()
         } catch {
             snapshot = previous
@@ -697,6 +831,7 @@ public actor EncryptedVaultStore: LocalMessageStore {
             createdAt: message.createdAt
         )
         snapshot.messages.append(chat)
+        snapshot.hiddenConversationIDs?.remove(message.conversationID)
         if seq > snapshot.lastAckedSeq {
             snapshot.lastAckedSeq = seq
         }

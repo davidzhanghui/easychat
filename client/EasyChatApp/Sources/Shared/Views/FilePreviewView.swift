@@ -21,6 +21,7 @@ import QuickLookUI
 /// - Office（PPT/Word/Excel/iWork）及其他文件：原生内嵌 QuickLook（macOS `QLPreviewView` / iOS `QLPreviewController`），关闭后自动销毁临时解密副本。
 public struct FilePreviewView: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.locale) private var locale
     @Environment(\.dismiss) private var dismiss
     @Bindable var store: AppStore
     let message: ChatMessage
@@ -56,6 +57,7 @@ public struct FilePreviewView: View {
     @State private var exportFeedback: String?
     #if os(iOS)
     @State private var shareFileURL: URL?
+    @State private var saving = false
     #endif
 
     public init(store: AppStore, message: ChatMessage) {
@@ -64,6 +66,42 @@ public struct FilePreviewView: View {
     }
 
     public var body: some View {
+        #if os(macOS)
+        VStack(spacing: 0) {
+            if let att = message.content.attachment {
+                macTopBar(for: att)
+                Divider().overlay(EasyChatTheme.outline(scheme))
+                previewBody(for: att)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay(alignment: .top) {
+                        StatusToastOverlay(message: $exportFeedback)
+                    }
+            }
+        }
+        .background(EasyChatTheme.background(scheme))
+        .frame(minWidth: 680, minHeight: 560)
+        .alert("从本机永久删除该文件？", isPresented: $showConfirmDelete) {
+            Button("取消", role: .cancel) {}
+            Button("永久删除", role: .destructive) {
+                let id = message.msgID
+                Task {
+                    await store.deleteLocalMessage(msgID: id)
+                    dismiss()
+                }
+            }
+        } message: {
+            Text("服务端无文件副本，从本机加密库永久删除后无法恢复。")
+        }
+        .task {
+            await loadPreview()
+        }
+        .onDisappear {
+            player?.pause()
+            player = nil
+            cleanupTempFile()
+        }
+        #else
         NavigationStack {
             VStack(spacing: 12) {
                 if let att = message.content.attachment {
@@ -89,18 +127,18 @@ public struct FilePreviewView: View {
             .padding(.top, 12)
             .background(EasyChatTheme.background(scheme))
             .navigationTitle("本地文件预览")
-            #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
-            #endif
+            .overlay(alignment: .top) {
+                StatusToastOverlay(message: $exportFeedback).fixedSize(horizontal: false, vertical: true)
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
+                        .disabled(saving)
                 }
             }
         }
-        #if os(macOS)
-        .frame(minWidth: 680, minHeight: 560)
-        #endif
+        .interactiveDismissDisabled(saving)
         .alert("从本机永久删除该文件？", isPresented: $showConfirmDelete) {
             Button("取消", role: .cancel) {}
             Button("永久删除", role: .destructive) {
@@ -120,21 +158,132 @@ public struct FilePreviewView: View {
             if contentKind == .video {
                 player?.pause()
                 player = nil
-                #if os(iOS)
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-                #endif
             } else {
                 player = nil
             }
             cleanupTempFile()
-            #if os(iOS)
             if let shareFileURL {
                 try? FileManager.default.removeItem(at: shareFileURL)
                 self.shareFileURL = nil
             }
-            #endif
         }
+        #endif
     }
+
+    #if os(macOS)
+    private func macTopBar(for att: AttachmentRecord) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: iconName(for: contentKind, att: att))
+                .font(.title3)
+                .foregroundStyle(EasyChatTheme.primary(scheme))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: att.fileName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(EasyChatTheme.textPrimary(scheme))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text("\(fileExtensionBadge(att.fileName)) · \(formatByteSize(att.sizeBytes)) · 已加密存于本机")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(EasyChatTheme.textSecondary(scheme))
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 8) {
+                if contentKind == .markdown || contentKind == .html {
+                    Picker("视图模式", selection: $previewMode) {
+                        ForEach(RichPreviewMode.allCases) { mode in
+                            Text(LocalizedStringKey(mode.rawValue)).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 160)
+                } else if contentKind == .image {
+                    macImageZoomPill
+                }
+
+                Button {
+                    saveFileOnMacOS(att: att)
+                } label: {
+                    Image(systemName: "square.and.arrow.down")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(isLoading ? EasyChatTheme.textSecondary(scheme) : EasyChatTheme.onPrimaryContainer(scheme))
+                        .frame(width: 32, height: 32)
+                        .background(
+                            isLoading ? EasyChatTheme.surfaceHigh(scheme) : EasyChatTheme.primaryContainer(scheme),
+                            in: Circle()
+                        )
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isLoading)
+                .accessibilityLabel("另存为")
+                .help("另存为")
+
+                Button {
+                    showConfirmDelete = true
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(EasyChatTheme.onDangerContainer(scheme))
+                        .frame(width: 32, height: 32)
+                        .background(EasyChatTheme.dangerContainer(scheme), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("从本机永久删除该文件")
+                .help("从本机永久删除该文件")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(EasyChatTheme.surfaceLow(scheme))
+    }
+
+    private var macImageZoomPill: some View {
+        HStack(spacing: 6) {
+            Button {
+                withAnimation(.easeOut(duration: 0.16)) { imageScale = max(1.0, imageScale - 0.5) }
+            } label: {
+                Image(systemName: "minus")
+                    .font(.caption2.weight(.bold))
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.plain)
+            .disabled(imageScale <= 1.01)
+            .accessibilityLabel("缩小图片")
+
+            Button {
+                withAnimation(.easeOut(duration: 0.18)) { imageScale = 1.0 }
+            } label: {
+                Text("\(Int((imageScale * 100).rounded()))%")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .frame(minWidth: 38)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("重置缩放比例")
+
+            Button {
+                withAnimation(.easeOut(duration: 0.16)) { imageScale = min(4.0, imageScale + 0.5) }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.caption2.weight(.bold))
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.plain)
+            .disabled(imageScale >= 3.99)
+            .accessibilityLabel("放大图片")
+        }
+        .foregroundStyle(EasyChatTheme.textPrimary(scheme))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(EasyChatTheme.surface(scheme), in: Capsule())
+    }
+    #endif
 
     private func headerCard(for att: AttachmentRecord) -> some View {
         HStack {
@@ -152,7 +301,7 @@ public struct FilePreviewView: View {
                     .foregroundStyle(EasyChatTheme.textSecondary(scheme))
             }
             Spacer()
-            LocalStatusPill("云端 0 B")
+            LocalStatusPill("云端 0 KB")
         }
         .padding()
         .background(EasyChatTheme.card(scheme), in: RoundedRectangle(cornerRadius: 14))
@@ -163,6 +312,7 @@ public struct FilePreviewView: View {
     private func bottomActionBar(for att: AttachmentRecord) -> some View {
         VStack(spacing: 8) {
             Divider().overlay(EasyChatTheme.outline(scheme))
+            #if os(macOS)
             if let exportFeedback {
                 Text(exportFeedback)
                     .font(.caption)
@@ -170,12 +320,13 @@ public struct FilePreviewView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
             }
+            #endif
             HStack(spacing: 10) {
                 #if os(macOS)
                 Button {
                     saveFileOnMacOS(att: att)
                 } label: {
-                    Label("保存至系统文件", systemImage: "square.and.arrow.down")
+                    Label("另存为", systemImage: "square.and.arrow.down")
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 11)
@@ -188,18 +339,24 @@ public struct FilePreviewView: View {
                 .buttonStyle(.plain)
                 .disabled(rawData == nil)
                 #else
-                if let url = tempFileURL ?? shareFileURL {
-                    ShareLink(item: url) {
-                        Label("保存或分享文件", systemImage: "square.and.arrow.up")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 11)
-                            .foregroundStyle(EasyChatTheme.onPrimaryContainer(scheme))
-                            .background(EasyChatTheme.primaryContainer(scheme), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
+                if contentKind == .video, let url = tempFileURL {
+                    AlbumActions(
+                        payload: .video(fileURL: url, fileName: att.fileName, mimeType: att.mimeType),
+                        shareURL: url,
+                        saving: $saving,
+                        feedback: $exportFeedback
+                    )
+                } else if contentKind == .image, let rawData {
+                    AlbumActions(
+                        payload: .photo(data: rawData, fileName: att.fileName),
+                        shareURL: tempFileURL ?? shareFileURL,
+                        saving: $saving,
+                        feedback: $exportFeedback
+                    )
+                } else if let url = tempFileURL ?? shareFileURL {
+                    FileExportActions(fileURL: url, fileName: att.fileName, feedback: $exportFeedback)
                 } else {
-                    Label("保存或分享文件", systemImage: "square.and.arrow.up")
+                    Label("存储到文件", systemImage: "folder.badge.plus")
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 11)
@@ -218,6 +375,9 @@ public struct FilePreviewView: View {
                         .background(EasyChatTheme.dangerContainer(scheme), in: Circle())
                 }
                 .buttonStyle(.plain)
+                #if os(iOS)
+                .disabled(saving)
+                #endif
                 .accessibilityLabel("从本机永久删除该文件")
                 .help("从本机永久删除该文件")
             }
@@ -229,17 +389,27 @@ public struct FilePreviewView: View {
 
     #if os(macOS)
     private func saveFileOnMacOS(att: AttachmentRecord) {
-        guard let data = rawData else { return }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = att.fileName
         panel.canCreateDirectories = true
-        panel.prompt = "保存文件"
+        panel.prompt = L("保存文件", locale: locale)
         guard panel.runModal() == .OK, let dst = panel.url else { return }
-        do {
-            try data.write(to: dst, options: .atomic)
-            exportFeedback = "已保存至：\(dst.lastPathComponent)"
-        } catch {
-            exportFeedback = "保存失败：\(error.localizedDescription)"
+        if let data = rawData {
+            do {
+                try data.write(to: dst, options: .atomic)
+                exportFeedback = LF("已保存至：%@", locale: locale, dst.lastPathComponent)
+            } catch {
+                exportFeedback = LF("保存失败：%@", locale: locale, error.localizedDescription)
+            }
+        } else {
+            Task {
+                do {
+                    try await store.exportAttachment(record: att, toFile: dst)
+                    exportFeedback = LF("已保存至：%@", locale: locale, dst.lastPathComponent)
+                } catch {
+                    exportFeedback = LF("保存失败：%@", locale: locale, error.localizedDescription)
+                }
+            }
         }
     }
     #endif
@@ -375,7 +545,9 @@ public struct FilePreviewView: View {
     }
 
     private func sourceTextView(_ text: String) -> some View {
-        PlatformSourceCodeView(text: text, isDark: scheme == .dark)
+        let ext = ((message.content.attachment?.fileName ?? "") as NSString).pathExtension
+        let language = contentKind == .markdown ? "md" : contentKind == .html ? "html" : ext
+        return HighlightedSourceView(text: text, language: language, isDark: scheme == .dark)
             .background(EasyChatTheme.surfaceLow(scheme), in: RoundedRectangle(cornerRadius: 14))
             .clipShape(RoundedRectangle(cornerRadius: 14))
             .overlay(
@@ -408,9 +580,16 @@ public struct FilePreviewView: View {
             return
         }
 
+        guard !Task.isCancelled else { return }
         let detected = Self.detectKind(for: att, data: data)
         self.contentKind = detected
+        #if os(macOS)
         self.rawData = data
+        #else
+        if detected != .video {
+            self.rawData = data
+        }
+        #endif
 
         switch detected {
         case .video:
@@ -505,14 +684,8 @@ public struct FilePreviewView: View {
         "xls", "xlsx", "xlt", "xltx", "numbers", "ods",
     ]
 
-    private static let explicitTextExtensions: Set<String> = [
-        "html", "htm", "md", "markdown", "txt", "json", "xml",
-        "yaml", "yml", "css", "js", "ts", "swift", "py", "go",
-        "sh", "csv", "log",
-    ]
-
     private static func isExplicitTextExtension(_ ext: String) -> Bool {
-        explicitTextExtensions.contains(ext)
+        ["txt", "csv", "log"].contains(ext) || SourceSyntax.supports(ext)
     }
 
     private static func isOfficeMIME(_ mime: String) -> Bool {
@@ -539,7 +712,7 @@ public struct FilePreviewView: View {
         if ext == "pdf" || mime == "application/pdf" {
             return .pdf
         }
-        if ext == "md" || ext == "markdown" || mime == "text/markdown" {
+        if ["md", "markdown", "mdown"].contains(ext) || mime == "text/markdown" {
             return .markdown
         }
         if ext == "html" || ext == "htm" || mime == "text/html" {
@@ -549,7 +722,7 @@ public struct FilePreviewView: View {
             return .office
         }
         if data.count <= 2 * 1024 * 1024 {
-            if explicitTextExtensions.contains(ext),
+            if isExplicitTextExtension(ext),
                decodeText(from: data, allowLegacyEncodings: true) != nil {
                 return .plainText
             }
@@ -717,15 +890,82 @@ private struct PlatformPDFView: UIViewRepresentable {
 
 // MARK: - 原生 TextKit 源码视图（大 HTML/Markdown 分块视口渲染，避免 SwiftUI 空白）
 
+private struct HighlightedSourceView: View {
+    let text: String
+    let language: String
+    let isDark: Bool
+    @State private var tokens: [SourceSyntax.Token] = []
+
+    var body: some View {
+        PlatformSourceCodeView(text: text, tokens: tokens, isDark: isDark)
+            .task(id: language) {
+                let worker = Task.detached(priority: .userInitiated) { [text, language] in
+                    SourceSyntax.tokens(in: text, extension: language)
+                }
+                let result = await withTaskCancellationHandler {
+                    await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
+                if !Task.isCancelled { tokens = result }
+            }
+    }
+}
+
+#if os(macOS)
+private typealias SourceColor = NSColor
+private typealias SourceFont = NSFont
+#else
+private typealias SourceColor = UIColor
+private typealias SourceFont = UIFont
+#endif
+
 @MainActor
 private final class SourceCodeCoordinator {
-    var lastText: String?
-    var lastIsDark: Bool?
+    private var lastText: String?
+    private var lastIsDark: Bool?
+    private var lastTokenCount = 0
+
+    func update(_ storage: NSTextStorage, source: PlatformSourceCodeView) {
+        let dark = source.isDark
+        guard lastText != source.text || lastIsDark != dark || lastTokenCount != source.tokens.count else { return }
+        lastIsDark = dark
+        lastTokenCount = source.tokens.count
+        storage.beginEditing()
+        defer { storage.endEditing() }
+        if lastText != source.text {
+            lastText = source.text
+            storage.replaceCharacters(in: NSRange(location: 0, length: storage.length), with: source.text)
+        }
+        let palette: [SourceSyntax.Kind: SourceColor] = [
+            .keyword: color(dark ? 0xDBB2FF : 0x7736A0),
+            .key: color(dark ? 0x90CAFF : 0x07569B),
+            .string: color(dark ? 0xB8DA8B : 0x356313),
+            .number: color(dark ? 0xFFB59D : 0x9B2F00),
+            .literal: color(dark ? 0xFFAEC6 : 0xAA2753),
+            .comment: color(dark ? 0xACAFA7 : 0x666960),
+        ]
+        storage.setAttributes([
+            .font: SourceFont.monospacedSystemFont(ofSize: 13, weight: .regular),
+            .foregroundColor: color(dark ? 0xEEECE6 : 0x1C1C19),
+        ], range: NSRange(location: 0, length: storage.length))
+        for token in source.tokens {
+            if let value = palette[token.kind] {
+                storage.addAttribute(.foregroundColor, value: value, range: token.range)
+            }
+        }
+    }
+
+    private func color(_ rgb: Int) -> SourceColor {
+        SourceColor(red: CGFloat(rgb >> 16) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
+                    blue: CGFloat(rgb & 255) / 255, alpha: 1)
+    }
 }
 
 #if os(macOS)
 private struct PlatformSourceCodeView: NSViewRepresentable {
     let text: String
+    let tokens: [SourceSyntax.Token]
     let isDark: Bool
 
     func makeCoordinator() -> SourceCodeCoordinator {
@@ -750,34 +990,19 @@ private struct PlatformSourceCodeView: NSViewRepresentable {
         textView.autoresizingMask = [.width]
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        textView.textColor = isDark
-            ? NSColor(red: 0xEE/255, green: 0xEC/255, blue: 0xE6/255, alpha: 1)
-            : NSColor(red: 0x1C/255, green: 0x1C/255, blue: 0x19/255, alpha: 1)
-        textView.string = text
-
         scrollView.documentView = textView
-        context.coordinator.lastText = text
-        context.coordinator.lastIsDark = isDark
         return scrollView
     }
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
-        guard let textView = nsView.documentView as? NSTextView else { return }
-        if context.coordinator.lastText != text {
-            context.coordinator.lastText = text
-            textView.string = text
-        }
-        if context.coordinator.lastIsDark != isDark {
-            context.coordinator.lastIsDark = isDark
-            textView.textColor = isDark
-                ? NSColor(red: 0xEE/255, green: 0xEC/255, blue: 0xE6/255, alpha: 1)
-                : NSColor(red: 0x1C/255, green: 0x1C/255, blue: 0x19/255, alpha: 1)
-        }
+        guard let storage = (nsView.documentView as? NSTextView)?.textStorage else { return }
+        context.coordinator.update(storage, source: self)
     }
 }
 #else
 private struct PlatformSourceCodeView: UIViewRepresentable {
     let text: String
+    let tokens: [SourceSyntax.Token]
     let isDark: Bool
 
     func makeCoordinator() -> SourceCodeCoordinator {
@@ -794,26 +1019,11 @@ private struct PlatformSourceCodeView: UIViewRepresentable {
         view.font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
         view.textContainerInset = UIEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
         view.textContainer.lineBreakMode = .byWordWrapping
-        view.textColor = isDark
-            ? UIColor(red: 0xEE/255, green: 0xEC/255, blue: 0xE6/255, alpha: 1)
-            : UIColor(red: 0x1C/255, green: 0x1C/255, blue: 0x19/255, alpha: 1)
-        view.text = text
-        context.coordinator.lastText = text
-        context.coordinator.lastIsDark = isDark
         return view
     }
 
     func updateUIView(_ uiView: UITextView, context: Context) {
-        if context.coordinator.lastText != text {
-            context.coordinator.lastText = text
-            uiView.text = text
-        }
-        if context.coordinator.lastIsDark != isDark {
-            context.coordinator.lastIsDark = isDark
-            uiView.textColor = isDark
-                ? UIColor(red: 0xEE/255, green: 0xEC/255, blue: 0xE6/255, alpha: 1)
-                : UIColor(red: 0x1C/255, green: 0x1C/255, blue: 0x19/255, alpha: 1)
-        }
+        context.coordinator.update(uiView.textStorage, source: self)
     }
 }
 #endif

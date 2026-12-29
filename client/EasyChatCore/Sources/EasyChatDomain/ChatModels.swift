@@ -341,16 +341,23 @@ public struct BackupArchivePayload: Sendable, Codable, Equatable {
     public let lastAckedSeq: Int64
     public let signalStateData: Data?
     public let attachmentDataBase64: [String: String]
+    /// v3 新增：已从聊天列表删除（联系人保留）的会话。v2 备份缺省视为全部可见。
+    public let hiddenConversationIDs: [String]?
+
+    /// 当前导出版本；导入兼容 `supportedSchemaVersions`。
+    public static let currentSchemaVersion = 3
+    public static let supportedSchemaVersions: ClosedRange<Int> = 2...3
 
     public init(
-        schemaVersion: Int = 2,
+        schemaVersion: Int = BackupArchivePayload.currentSchemaVersion,
         exportedAt: Date = Date(),
         identity: LocalIdentitySecrets,
         contacts: [ContactRecord],
         messages: [ChatMessage],
         lastAckedSeq: Int64,
         signalStateData: Data? = nil,
-        attachmentDataBase64: [String: String] = [:]
+        attachmentDataBase64: [String: String] = [:],
+        hiddenConversationIDs: [String]? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.exportedAt = exportedAt
@@ -360,6 +367,7 @@ public struct BackupArchivePayload: Sendable, Codable, Equatable {
         self.lastAckedSeq = lastAckedSeq
         self.signalStateData = signalStateData
         self.attachmentDataBase64 = attachmentDataBase64
+        self.hiddenConversationIDs = hiddenConversationIDs
     }
 }
 
@@ -402,13 +410,24 @@ public struct WireAttachmentPayload: Sendable, Codable, Equatable {
 }
 
 public func formatByteSize(_ bytes: Int64) -> String {
-    if bytes <= 0 { return "0 B" }
+    if bytes <= 0 { return "0 KB" }
     let kb: Double = 1024
-    let mb = kb * 1024
-    let gb = mb * 1024
     let value = Double(bytes)
-    if value >= gb { return String(format: "%.1f GB", value / gb) }
-    if value >= mb { return String(format: "%.1f MB", value / mb) }
-    if value >= kb { return String(format: "%.0f KB", value / kb) }
-    return "\(bytes) B"
+    if bytes < 1024 {
+        let hundredths = Int(((value / kb) * 100.0).rounded(.toNearestOrAwayFromZero))
+        if hundredths >= 100 { return "1 KB" }
+        return String(format: "%.2f KB", Double(hundredths) / 100.0)
+    }
+    let roundedKB = Int64((value / kb).rounded(.toNearestOrAwayFromZero))
+    if roundedKB < 1024 {
+        return "\(roundedKB) KB"
+    }
+    let mb = kb * 1024
+    let roundedMB = Int64((value / mb).rounded(.toNearestOrAwayFromZero))
+    if roundedMB < 1024 {
+        return "\(roundedMB) MB"
+    }
+    let gb = mb * 1024
+    let roundedGB = Int64((value / gb).rounded(.toNearestOrAwayFromZero))
+    return "\(roundedGB) GB"
 }
